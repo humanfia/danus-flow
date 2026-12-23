@@ -1,0 +1,21 @@
+format = "0"
+type = "flow"
+id = "danus_flow"
+name = "Formal-Danus"
+description = "Formal-Danus: Lean 4 Fact-Graph mathematical reasoning swarm as Humanize flows backed by Seele."
+url = "git+https://github.com/humanfia/danus-flow"
+
+[entries.research]
+function = "__init__:research"
+name = "Research Swarm"
+description = "MainAgent strategy loop and parallel Lean 4 worker swarm with content-addressed FactGraph and Seele kernel write gate."
+
+[entries.write_paper]
+function = "__init__:write_paper"
+name = "Write Paper"
+description = "Isolated Author sub-flow rendering the verified FactGraph closure into a LaTeX manuscript citing exact Lean 4 certificates."
+
+[entries.human_summary]
+function = "__init__:human_summary"
+name = "Human Summary"
+description = "Isolated Summarizer sub-flow producing a clean mathematical summary with zero fact_id or swarm vocabulary leakage."
