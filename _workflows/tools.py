@@ -12,12 +12,29 @@ Enforced invariants:
 from __future__ import annotations
 
 import contextvars
+from collections.abc import Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Self
 
-from hmz.flows import Agent, FakeTool, FakeToolAgentMixin, Permission
+from hmz.flows import (
+    Access,
+    Agent,
+    FakeTool,
+    FakeToolAgentMixin,
+    Permission,
+    Rule,
+    allow,
+    deny,
+    read_only,
+)
 from pydantic import BaseModel, Field
+
+try:
+    from hmz.runtime.flowing.viewing import CALLING as _HMZ_FLOW_CALLING
+except ImportError:  # pragma: no cover
+    _HMZ_FLOW_CALLING = None
 
 from _core.factgraph import FactGraph
 from _core.memory import GlobalMemory
@@ -34,32 +51,58 @@ SUMMARY_SKILL = "danus-summary"
 
 @dataclass
 class DanusRuntimeContext:
-    """Active per-run stores bound into ``contextvars`` for tool execution."""
+    """Active per-run stores bound across both task-local and ``tools.sock`` threads."""
 
     problem_id: str
     fact_graph: FactGraph
     global_memory: GlobalMemory
     seele: SeeleClient
+    active_authors: list[str] = field(default_factory=list)
 
 
 _RUNTIME_CTX: contextvars.ContextVar[DanusRuntimeContext | None] = (
     contextvars.ContextVar("danus_runtime_ctx", default=None)
 )
 _CURRENT_AUTHOR: contextvars.ContextVar[str] = contextvars.ContextVar(
-    "danus_current_author", default="unknown"
+    "danus_current_author", default=""
 )
+# Cross-thread registries for real hmz Toolbox -> asyncio.run_coroutine_threadsafe tool calls
+_CALL_CTX_REGISTRY: dict[int, DanusRuntimeContext] = {}
+_ACTIVE_CTX_STACK: list[DanusRuntimeContext] = []
 
 
 @contextmanager
 def bind_runtime_context(
     ctx: DanusRuntimeContext, *, author: str | None = None
 ) -> Iterator[None]:
-    """Bind a ``DanusRuntimeContext`` (and optional author) for the current async task."""
+    """Bind ``DanusRuntimeContext`` for both task-local calls and ``tools.sock`` threads."""
     tok_ctx = _RUNTIME_CTX.set(ctx)
     tok_author = _CURRENT_AUTHOR.set(author) if author is not None else None
+    call_node = _HMZ_FLOW_CALLING.get() if _HMZ_FLOW_CALLING is not None else None
+    call_key = id(call_node) if call_node is not None else None
+    prev_call_ctx = _CALL_CTX_REGISTRY.get(call_key) if call_key is not None else None
+    if call_key is not None:
+        _CALL_CTX_REGISTRY[call_key] = ctx
+    _ACTIVE_CTX_STACK.append(ctx)
+    if author is not None:
+        ctx.active_authors.append(author)
     try:
         yield
     finally:
+        if author is not None:
+            for idx in range(len(ctx.active_authors) - 1, -1, -1):
+                if ctx.active_authors[idx] == author:
+                    ctx.active_authors.pop(idx)
+                    break
+        for idx in range(len(_ACTIVE_CTX_STACK) - 1, -1, -1):
+            if _ACTIVE_CTX_STACK[idx] is ctx:
+                _ACTIVE_CTX_STACK.pop(idx)
+                break
+        if call_key is not None:
+            if prev_call_ctx is None:
+                _CALL_CTX_REGISTRY.pop(call_key, None)
+            else:
+                _CALL_CTX_REGISTRY[call_key] = prev_call_ctx
         if tok_author is not None:
             _CURRENT_AUTHOR.reset(tok_author)
         _RUNTIME_CTX.reset(tok_ctx)
@@ -67,19 +110,58 @@ def bind_runtime_context(
 
 @contextmanager
 def bind_author(author: str) -> Iterator[None]:
-    """Bind the active agent identity for tool attribution in the current async task."""
+    """Bind the active agent identity for tool attribution in this task and ``ctx``."""
     tok = _CURRENT_AUTHOR.set(author)
+    ctx = _RUNTIME_CTX.get() or (_ACTIVE_CTX_STACK[-1] if _ACTIVE_CTX_STACK else None)
+    if ctx is not None:
+        ctx.active_authors.append(author)
     try:
         yield
     finally:
+        if ctx is not None:
+            for idx in range(len(ctx.active_authors) - 1, -1, -1):
+                if ctx.active_authors[idx] == author:
+                    ctx.active_authors.pop(idx)
+                    break
         _CURRENT_AUTHOR.reset(tok)
 
 
 def _require_ctx() -> DanusRuntimeContext:
     ctx = _RUNTIME_CTX.get()
-    if ctx is None:
-        raise RuntimeError("DanusRuntimeContext is not bound in this task")
-    return ctx
+    if ctx is not None:
+        return ctx
+    if _HMZ_FLOW_CALLING is not None:
+        call_node = _HMZ_FLOW_CALLING.get()
+        if call_node is not None:
+            bound = _CALL_CTX_REGISTRY.get(id(call_node))
+            if bound is not None:
+                return bound
+    if _ACTIVE_CTX_STACK:
+        return _ACTIVE_CTX_STACK[-1]
+    raise RuntimeError("DanusRuntimeContext is not bound in this task")
+
+
+def _resolve_author(
+    ctx: DanusRuntimeContext,
+    *,
+    explicit: str = "",
+    role_default: str = "worker",
+) -> str:
+    if explicit.strip():
+        return explicit.strip()
+    local_author = _CURRENT_AUTHOR.get()
+    if local_author:
+        return local_author
+    if role_default == "main":
+        return "main"
+    worker_authors = [a for a in ctx.active_authors if a and a != "main"]
+    if len(set(worker_authors)) == 1:
+        return worker_authors[-1]
+    if worker_authors:
+        return worker_authors[-1]
+    if ctx.active_authors:
+        return ctx.active_authors[-1]
+    return role_default
 
 
 # ---------------------------------------------------------------------------
@@ -105,6 +187,10 @@ class GmAddInput(BaseModel):
     refs: list[str] = Field(
         default_factory=list,
         description="Optional referenced fact_ids or entry_ids.",
+    )
+    author: str = Field(
+        default="",
+        description="Optional agent identifier (e.g. 'worker-1' or 'main').",
     )
 
 
@@ -148,6 +234,10 @@ class FactSubmitInput(BaseModel):
         default=False,
         description="Set True iff this fact directly proves the problem's target theorem.",
     )
+    author: str = Field(
+        default="",
+        description="Optional worker identifier (e.g. 'worker-1').",
+    )
 
 
 class FactSearchInput(BaseModel):
@@ -172,10 +262,12 @@ class SeeleSearchInput(BaseModel):
 # ---------------------------------------------------------------------------
 
 
-async def _handle_gm_add(args: GmAddInput) -> dict[str, Any]:
+async def _handle_gm_add(
+    args: GmAddInput, *, role_default: str = "worker"
+) -> dict[str, Any]:
     ctx = _require_ctx()
     entry = await ctx.global_memory.add(
-        author=_CURRENT_AUTHOR.get(),
+        author=_resolve_author(ctx, explicit=args.author, role_default=role_default),
         kind=args.kind,
         title=args.title,
         body=args.body,
@@ -184,6 +276,14 @@ async def _handle_gm_add(args: GmAddInput) -> dict[str, Any]:
         refs=args.refs,
     )
     return entry.to_dict()
+
+
+async def _handle_worker_gm_add(args: GmAddInput) -> dict[str, Any]:
+    return await _handle_gm_add(args, role_default="worker")
+
+
+async def _handle_main_gm_add(args: GmAddInput) -> dict[str, Any]:
+    return await _handle_gm_add(args, role_default="main")
 
 
 async def _handle_gm_search(args: GmSearchInput) -> list[dict[str, Any]]:
@@ -199,7 +299,7 @@ async def _handle_fact_submit(args: FactSubmitInput) -> dict[str, Any]:
         seele=ctx.seele,
         global_memory=ctx.global_memory,
         problem_id=ctx.problem_id,
-        author=_CURRENT_AUTHOR.get(),
+        author=_resolve_author(ctx, explicit=args.author, role_default="worker"),
         statement=args.statement,
         proof=args.proof,
         theorem_name=args.theorem_name,
@@ -222,7 +322,7 @@ async def _handle_fact_revoke(args: FactRevokeInput) -> dict[str, Any]:
     ctx = _require_ctx()
     revoked = await ctx.fact_graph.revoke(args.fact_id, reason=args.reason)
     await ctx.global_memory.add(
-        author=_CURRENT_AUTHOR.get(),
+        author=_resolve_author(ctx, role_default="main"),
         kind="direction",
         title=f"fact_revoke cascade ({args.fact_id})",
         body=f"Revoked {len(revoked)} fact(s) ({', '.join(revoked)}): {args.reason}",
@@ -242,12 +342,19 @@ async def _handle_seele_search(args: SeeleSearchInput) -> list[dict[str, Any]]:
 # Role-Gated FakeTool Definitions
 # ---------------------------------------------------------------------------
 
-GM_ADD_TOOL = FakeTool(
+WORKER_GM_ADD_TOOL = FakeTool(
     name="gm_add",
     about="Append an entry to project-shared GlobalMemory.",
-    call=_handle_gm_add,
+    call=_handle_worker_gm_add,
     takes=GmAddInput,
 )
+MAIN_GM_ADD_TOOL = FakeTool(
+    name="gm_add",
+    about="Append an entry to project-shared GlobalMemory.",
+    call=_handle_main_gm_add,
+    takes=GmAddInput,
+)
+GM_ADD_TOOL = WORKER_GM_ADD_TOOL
 GM_SEARCH_TOOL = FakeTool(
     name="gm_search",
     about="Search project-shared GlobalMemory using BM25.",
@@ -281,7 +388,7 @@ SEELE_SEARCH_TOOL = FakeTool(
 
 # Strict Danus role separation tables
 WORKER_TOOLS: tuple[FakeTool, ...] = (
-    GM_ADD_TOOL,
+    WORKER_GM_ADD_TOOL,
     GM_SEARCH_TOOL,
     FACT_SUBMIT_TOOL,
     FACT_SEARCH_TOOL,
@@ -289,7 +396,7 @@ WORKER_TOOLS: tuple[FakeTool, ...] = (
 )
 
 MAIN_TOOLS: tuple[FakeTool, ...] = (
-    GM_ADD_TOOL,
+    MAIN_GM_ADD_TOOL,
     GM_SEARCH_TOOL,
     FACT_SEARCH_TOOL,
     FACT_REVOKE_TOOL,
@@ -306,41 +413,157 @@ def main_tool_names() -> tuple[str, ...]:
 
 
 # ---------------------------------------------------------------------------
-# Typed Agent Roles
+# Typed Agent Roles (explicit network=True / WebSearch ON + deny_paths guard)
 # ---------------------------------------------------------------------------
 
 
-class WorkerAgent(Agent, FakeToolAgentMixin):
+def _normalize_deny_rule_path(raw: str) -> str:
+    text = raw.strip()
+    if not text:
+        return ""
+    if ".." in text.split("/"):
+        return str(Path(text).expanduser().resolve())
+    if text in ("/", "~", ".") or text.startswith(("/", "~/", "./")):
+        return text
+    return f"./{text}"
+
+
+def permission_with_deny_paths(
+    *,
+    preset: str = "workspace-write",
+    deny_paths: Sequence[str] = (),
+    network: bool = True,
+) -> Permission:
+    """Build a ``Permission`` keeping ``network=True`` (`WebSearch` ON) while hiding ``deny_paths``."""
+    clean_denies = tuple(
+        dict.fromkeys(
+            norm
+            for p in deny_paths
+            if isinstance(p, str) and (norm := _normalize_deny_rule_path(p))
+        )
+    )
+    if not clean_denies:
+        return Permission(preset=preset, network=network)
+    host_denies = tuple(
+        deny(p) for p in clean_denies if not (p == "." or p.startswith("./"))
+    )
+    workspace_denies = tuple(
+        deny(p) for p in clean_denies if p == "." or p.startswith("./")
+    )
+    work_anchor = (read_only("."),) if preset == "read-only" else (allow("."),)
+    return Permission(
+        preset=preset,
+        network=network,
+        granular=(*host_denies, *work_anchor, *workspace_denies),
+    )
+
+
+def extract_deny_paths(permission: Permission | None) -> tuple[str, ...]:
+    if permission is None:
+        return ()
+    return tuple(
+        dict.fromkeys(
+            rule.path
+            for rule in permission.granular
+            if isinstance(rule, Rule) and rule.access == Access.NONE and rule.path
+        )
+    )
+
+
+def narrow_agent_deny_paths[TAgent: Agent](
+    agent: TAgent,
+    deny_paths: Sequence[str] = (),
+) -> TAgent:
+    """Narrow ``agent`` to hide ``deny_paths`` while preserving its preset and ``network=True``."""
+    grant = getattr(agent, "grant", None)
+    base_perm = getattr(grant, "permission", None)
+    if not isinstance(base_perm, Permission):
+        base_perm = getattr(
+            agent,
+            "_permission",
+            Permission(preset="workspace-write", network=True),
+        )
+    inherited = extract_deny_paths(base_perm)
+    merged_denies = tuple(
+        dict.fromkeys(
+            norm
+            for p in (*inherited, *deny_paths)
+            if isinstance(p, str) and (norm := _normalize_deny_rule_path(p))
+        )
+    )
+    if not merged_denies or merged_denies == inherited:
+        return agent
+    narrowed = permission_with_deny_paths(
+        preset=base_perm.preset,
+        deny_paths=merged_denies,
+        network=base_perm.network,
+    )
+    return agent.derive(permission=narrowed)
+
+
+class _DenyPathsAgentMixin:
+    """Role helpers exposing ``deny_paths`` and ``with_deny_paths`` without extra role fields."""
+
+    _permission: Permission
+
+    @property
+    def deny_paths(self) -> tuple[str, ...]:
+        grant = getattr(self, "grant", None)
+        perm = getattr(grant, "permission", None)
+        return extract_deny_paths(
+            perm if isinstance(perm, Permission) else getattr(self, "_permission", None)
+        )
+
+    @classmethod
+    def permission_for(cls, *, deny_paths: Sequence[str] = ()) -> Permission:
+        base = getattr(
+            cls,
+            "_permission",
+            Permission(preset="workspace-write", network=True),
+        )
+        return permission_with_deny_paths(
+            preset=base.preset or "workspace-write",
+            deny_paths=(*extract_deny_paths(base), *deny_paths),
+            network=bool(base.network),
+        )
+
+    @classmethod
+    def with_deny_paths(cls, *deny_paths: str) -> type[Self]:
+        perm = cls.permission_for(deny_paths=deny_paths)
+        return type(cls.__name__, (cls,), {"_permission": perm})
+
+
+class WorkerAgent(_DenyPathsAgentMixin, Agent, FakeToolAgentMixin):
     """Formal-Danus proving worker: can ``fact_submit``, cannot ``fact_revoke``."""
 
-    _permission = Permission(preset="workspace-write")
+    _permission = Permission(preset="workspace-write", network=True)
     _skills = (WORKER_SKILL,)
     _tools = WORKER_TOOLS
 
 
-class MainAgent(Agent, FakeToolAgentMixin):
+class MainAgent(_DenyPathsAgentMixin, Agent, FakeToolAgentMixin):
     """Formal-Danus orchestrator: can ``fact_revoke`` and steer, cannot ``fact_submit``."""
 
-    _permission = Permission(preset="read-only")
+    _permission = Permission(preset="read-only", network=True)
     _skills = (MAIN_SKILL,)
     _tools = MAIN_TOOLS
 
 
-class OracleAgent(Agent):
+class OracleAgent(_DenyPathsAgentMixin, Agent):
     """Optional read-only mathematical advisor consulted by MainAgent."""
 
-    _permission = Permission(preset="read-only")
+    _permission = Permission(preset="read-only", network=True)
 
 
-class AuthorAgent(Agent):
+class AuthorAgent(_DenyPathsAgentMixin, Agent):
     """Isolated LaTeX manuscript author fed verified FactGraph closure."""
 
-    _permission = Permission(preset="workspace-write")
+    _permission = Permission(preset="workspace-write", network=True)
     _skills = (AUTHOR_SKILL,)
 
 
-class SummarizerAgent(Agent):
+class SummarizerAgent(_DenyPathsAgentMixin, Agent):
     """Isolated human-summary writer fed only scrubbed verified mathematics."""
 
-    _permission = Permission(preset="read-only")
+    _permission = Permission(preset="read-only", network=True)
     _skills = (SUMMARY_SKILL,)

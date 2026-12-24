@@ -11,7 +11,7 @@ from hmz.flows import FlowContext, Markdown, Outworlder
 from _core.factgraph import FactGraph
 from _core.fs import EnvFS
 from _core.memory import GlobalMemory, LocalMemory
-from _seele.runtime import SeeleNode, SeeleNodePool, Workspace, open_seele
+from _seele.runtime import SeeleClient, SeeleNode, SeeleNodePool, Workspace, open_seele
 from _workflows.tools import (
     DanusRuntimeContext,
     MainAgent,
@@ -19,9 +19,12 @@ from _workflows.tools import (
     WorkerAgent,
     bind_author,
     bind_runtime_context,
+    narrow_agent_deny_paths,
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from _core.factgraph import Fact
 
 
@@ -63,6 +66,7 @@ async def _run_one_worker(
     workspace: Workspace,
     fact_graph: FactGraph,
     global_memory: GlobalMemory,
+    seele_client: SeeleClient,
     semaphore: asyncio.Semaphore,
     fs: EnvFS,
 ) -> dict[str, Any]:
@@ -84,10 +88,13 @@ async def _run_one_worker(
             "\n".join(f"- [r{n['round']}] {n['note']}" for n in prior_notes)
             or "(empty)"
         )
+        guard_notice = seele_client.anti_copy_prompt_notice()
 
         prompt = (
             f"# Formal-Danus Worker Turn ({worker_id}, effort={effort}, round={round_index})\n\n"
-            f"## Project\n`{project_id}`\n\n"
+            f"## Project\n`{project_id}`\n"
+            f"SEELE_ENV: `{seele_client.shell_env_assignment()}`\n"
+            f"{guard_notice}\n"
             f"## Target Problem\n{task}\n\n"
             f"## Latest Elaboration\n{elab_text}\n\n"
             f"## Latest Master Guidance\n{guidance_text}\n\n"
@@ -96,8 +103,11 @@ async def _run_one_worker(
             f"## Your Private Local Memory\n{local_text}\n\n"
             "## Instructions\n"
             "- Use `seele_search`, `fact_search`, and `gm_search` to ground your work.\n"
-            "- Submit kernel-verified Lean 4 lemmas or the target theorem via `fact_submit` "
-            "(zero `sorry`, standard axioms only; set `is_target=true` iff proving the target).\n"
+            f"- Submit kernel-verified Lean 4 lemmas or the target theorem via `fact_submit` "
+            f"(pass `author={worker_id!r}`, zero `sorry`, standard axioms only; set `is_target=true` iff proving the target).\n"
+            "- Coordinate strictly through `FactGraph` (`Danus/F_<fact_id>.lean` via `fact_submit`) "
+            "and `GlobalMemory` (`gm_add` with `author="
+            f"{worker_id!r}`); do NOT create uncoordinated scratch `.lean` files across `Submission/`.\n"
             "- Log non-trivial dead ends, counterexamples, or proof attempts via `gm_add`.\n"
             "- Return a concise summary of what you attempted and verified this round."
         )
@@ -140,8 +150,16 @@ async def run_research(
     seele_workers: int = 1,
     max_infra_retries: int = 2,
     outworlder_interval: int = 1,
+    exclude_sources: Sequence[str] = (),
+    exclude_same_problem: str = "",
+    deny_paths: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Run the Formal-Danus research loop with resumable state persistence."""
+    main = narrow_agent_deny_paths(main, deny_paths)
+    worker = narrow_agent_deny_paths(worker, deny_paths)
+    if oracle is not None:
+        oracle = narrow_agent_deny_paths(oracle, deny_paths)
+
     state = ctx.state
     resolved_project_id = (
         str(state["project_id"])
@@ -186,6 +204,8 @@ async def run_research(
         account=resolved_project_id,
         workers=seele_workers,
         max_infra_retries=max_infra_retries,
+        exclude_sources=exclude_sources,
+        exclude_same_problem=exclude_same_problem,
     ) as seele_client:
         if state is not None:
             state["seele_tier"] = seele_client.tier
@@ -230,7 +250,8 @@ async def run_research(
                 )
                 main_prompt = (
                     f"# Formal-Danus MainAgent Strategy Turn (round={round_index})\n\n"
-                    f"## Project\n`{resolved_project_id}`\n\n"
+                    f"## Project\n`{resolved_project_id}`\n"
+                    f"{seele_client.anti_copy_prompt_notice()}\n"
                     f"## Target Problem\n{task}\n\n"
                     f"## Active Verified Facts ({len(active_facts)})\n"
                     f"{_format_facts_brief(active_facts)}\n\n"
@@ -323,6 +344,7 @@ async def run_research(
                                     workspace=workspace,
                                     fact_graph=fact_graph,
                                     global_memory=global_memory,
+                                    seele_client=seele_client,
                                     semaphore=semaphore,
                                     fs=fs,
                                 )

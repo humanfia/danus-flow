@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import json
 import uuid
@@ -103,9 +104,11 @@ class GlobalMemory:
 
     def __init__(self, fs: AsyncFS) -> None:
         self._fs = fs
+        self._lock = asyncio.Lock()
 
     async def all_entries(self) -> list[GlobalMemoryEntry]:
-        raw = await self._fs.read_text(self.ENTRIES_PATH)
+        async with self._lock:
+            raw = await self._fs.read_text(self.ENTRIES_PATH)
         if not raw:
             return []
         entries: list[GlobalMemoryEntry] = []
@@ -158,14 +161,15 @@ class GlobalMemory:
             refs=tuple(str(r).strip() for r in refs if str(r).strip()),
             extra=dict(extra or {}),
         )
-        existing = await self._fs.read_text(self.ENTRIES_PATH) or ""
         line = json.dumps(entry.to_dict(), ensure_ascii=False)
-        new_content = (
-            f"{existing}{line}\n"
-            if existing.endswith("\n") or not existing
-            else f"{existing}\n{line}\n"
-        )
-        await self._fs.write_text(self.ENTRIES_PATH, new_content)
+        async with self._lock:
+            existing = await self._fs.read_text(self.ENTRIES_PATH) or ""
+            new_content = (
+                f"{existing}{line}\n"
+                if existing.endswith("\n") or not existing
+                else f"{existing}\n{line}\n"
+            )
+            await self._fs.write_text(self.ENTRIES_PATH, new_content)
         return entry
 
     async def latest(
@@ -230,6 +234,7 @@ class LocalMemory:
 
     def __init__(self, fs: AsyncFS, worker_id: str) -> None:
         self._fs = fs
+        self._lock = asyncio.Lock()
         safe_id = "".join(
             ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in worker_id
         )
@@ -247,14 +252,15 @@ class LocalMemory:
         }
         if extra:
             record["extra"] = extra
-        existing = await self._fs.read_text(self.path) or ""
         line = json.dumps(record, ensure_ascii=False)
-        new_content = (
-            f"{existing}{line}\n"
-            if existing.endswith("\n") or not existing
-            else f"{existing}\n{line}\n"
-        )
-        await self._fs.write_text(self.path, new_content)
+        async with self._lock:
+            existing = await self._fs.read_text(self.path) or ""
+            new_content = (
+                f"{existing}{line}\n"
+                if existing.endswith("\n") or not existing
+                else f"{existing}\n{line}\n"
+            )
+            await self._fs.write_text(self.path, new_content)
 
     async def tail(self, limit: int = 8) -> list[dict[str, Any]]:
         raw = await self._fs.read_text(self.path)
