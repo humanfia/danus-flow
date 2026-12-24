@@ -1,7 +1,7 @@
 """Zero-config 4-tier Seele runtime lifecycle manager and typed CLI client.
 
 Interacts with Seele exclusively through its standard CLI protocol:
-  - ``seele manager start``
+  - ``seele manager start [--listen <endpoint>]``
   - ``seele worker start --join <endpoint>``
   - ``seele build [--force] --json <path>``
   - ``seele search [-k N] --json [--] <query>``
@@ -11,12 +11,19 @@ Interacts with Seele exclusively through its standard CLI protocol:
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import http.client
 import json
 import os
 import re
+import secrets
+import shlex
+import ssl
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import urlsplit
 
 from hmz.flows import (
     ComputeEnvMixin,
@@ -53,10 +60,15 @@ STANDARD_LEAN_AXIOMS: frozenset[str] = frozenset(
 )
 
 _SORRY_RE = re.compile(
-    r"(?:declaration uses ['\"]?sorry['\"]?|\bsorryAx\b|\buses sorry\b|\badmit\b)",
+    r"(?:declaration uses [`'\"]?sorry[`'\"]?|\bsorryAx\b|\buses sorry\b|\badmit\b)",
     re.IGNORECASE,
 )
-_AXIOM_LIST_RE = re.compile(r"depends on axioms:\s*\[([^\]]*)\]", re.IGNORECASE)
+_AXIOM_LIST_RE = re.compile(
+    r"depends on (?:non-standard )?axioms?(?:\s+that\s+are\s+not\s+allowed)?:\s*(?:\[([^\]]*)\]|([^\n]+))",
+    re.IGNORECASE,
+)
+_SERVICE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_ENDPOINT_RE = re.compile(r"((?:tcp|unix)://[^\s\"']+)")
 
 
 @dataclass(frozen=True)
@@ -130,8 +142,11 @@ class SeeleBuildResult:
         bad: list[str] = []
         for text in self.diagnostic_texts:
             for match in _AXIOM_LIST_RE.finditer(text):
-                for raw in match.group(1).split(","):
-                    axiom = raw.strip().strip("'\"")
+                raw_group = (
+                    match.group(1) if match.group(1) is not None else match.group(2)
+                )
+                for raw in (raw_group or "").split(","):
+                    axiom = raw.strip().strip("'\"`")
                     if axiom and axiom not in STANDARD_LEAN_AXIOMS and axiom not in bad:
                         bad.append(axiom)
         return bad
@@ -232,14 +247,32 @@ class SeeleSearchHit:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SeeleSearchHit:
-        known = {"name", "module", "source", "signature", "type", "doc", "score"}
+        known = {
+            "name",
+            "module",
+            "source",
+            "signature",
+            "statement",
+            "type",
+            "doc",
+            "docstring",
+            "score",
+        }
         extra = {k: v for k, v in data.items() if k not in known}
+        raw_sig = (
+            data.get("signature") or data.get("statement") or data.get("type") or ""
+        )
+        raw_doc = data.get("docstring")
+        if raw_doc is None and isinstance(data.get("doc"), str):
+            raw_doc = data["doc"]
+        elif isinstance(data.get("doc"), int):
+            extra["doc_id"] = data["doc"]
         return cls(
-            name=str(data.get("name", "")),
-            module=str(data.get("module", "")),
-            source=str(data.get("source", "mathlib")),
-            signature=str(data.get("signature", data.get("type", ""))),
-            doc=str(data.get("doc", "")),
+            name=str(data.get("name") or ""),
+            module=str(data.get("module") or ""),
+            source=str(data.get("source") or "mathlib"),
+            signature=str(raw_sig),
+            doc=str(raw_doc or ""),
             score=float(data.get("score", 0.0) or 0.0),
             extra=extra,
         )
@@ -257,6 +290,29 @@ class SeeleSearchHit:
         if self.extra:
             out.update(self.extra)
         return out
+
+
+def _unwrap_search_hits(payload: Any) -> list[dict[str, Any]]:
+    """Unwrap Seele's ``list[QueryResult]`` output while preserving flat list/dict forms."""
+    raw_items: list[Any]
+    if isinstance(payload, list):
+        raw_items = payload
+    elif isinstance(payload, dict):
+        candidates = payload.get("results") or payload.get("hits") or []
+        raw_items = list(candidates) if isinstance(candidates, list) else []
+    else:
+        return []
+
+    hits: list[dict[str, Any]] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        nested = item.get("hits")
+        if isinstance(nested, list) and "name" not in item:
+            hits.extend(h for h in nested if isinstance(h, dict))
+        else:
+            hits.append(item)
+    return hits
 
 
 class SeeleClient:
@@ -329,21 +385,344 @@ class SeeleClient:
             payload = json.loads(res.stdout)
         except json.JSONDecodeError:
             return []
-        items: list[Any]
-        if isinstance(payload, list):
-            items = payload
-        elif isinstance(payload, dict):
-            items = list(payload.get("results") or payload.get("hits") or [])
-        else:
-            items = []
-        return [SeeleSearchHit.from_dict(x) for x in items if isinstance(x, dict)]
+        return [SeeleSearchHit.from_dict(x) for x in _unwrap_search_hits(payload)]
 
 
-async def _start_manager(env: ShellEnvMixin, *, endpoint: str | None = None) -> str:
+def parse_service_spec(spec: str) -> str | None:
+    """Extract service name from ``@service[:<name>]`` or ``service[:<name>]``."""
+    raw = spec.strip()
+    if raw in ("@service", "service"):
+        return "default"
+    for prefix in ("@service:", "service:"):
+        if raw.startswith(prefix):
+            name = raw[len(prefix) :].strip()
+            if not _SERVICE_NAME_RE.fullmatch(name):
+                raise ValueError(f"invalid Seele service specifier: {spec!r}")
+            return name
+    return None
+
+
+def _normalize_cli_endpoint(endpoint_url: str) -> str:
+    """Normalize HTTP/WS service URLs to ``tcp://host:port`` for the ``seele`` CLI."""
+    raw = endpoint_url.strip()
+    if raw.startswith(("tcp://", "unix://")):
+        return raw
+    parsed = urlsplit(raw)
+    if parsed.scheme in ("http", "ws") and parsed.hostname and parsed.port:
+        host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+        return f"tcp://{host}:{parsed.port}"
+    return raw
+
+
+def _post_lease_sync(
+    *,
+    host: str,
+    port: int,
+    use_tls: bool,
+    path: str,
+    token: str,
+    lease_id: str,
+) -> tuple[int, dict[str, Any]]:
+    conn_cls = http.client.HTTPSConnection if use_tls else http.client.HTTPConnection
+    conn = conn_cls(host, port, timeout=5.0)
+    try:
+        body = json.dumps({"lease_id": lease_id}).encode("utf-8")
+        conn.request(
+            "POST",
+            path,
+            body=body,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+            },
+        )
+        with conn.getresponse() as resp:
+            raw = resp.read(65536)
+            data = json.loads(raw.decode("utf-8")) if raw else {}
+            return resp.status, data if isinstance(data, dict) else {}
+    finally:
+        conn.close()
+
+
+class _StandaloneServiceBridge:
+    """Stdlib-only loopback ``Bearer``-injecting TCP bridge + lease keeper for ``@service:<name>``."""
+
+    def __init__(self, service_name: str, *, state_dir: Path | None = None) -> None:
+        self.service_name = service_name
+        self._state_dir = state_dir
+        self._server: asyncio.Server | None = None
+        self._hb_task: asyncio.Task[None] | None = None
+        self._stop_ev = asyncio.Event()
+        self._lease_active = False
+        self._lease_id = f"danus-{os.getpid()}-{secrets.token_hex(8)}"
+        self._upstream_host = ""
+        self._upstream_port = 0
+        self._upstream_tls = False
+        self._token = ""
+        self.endpoint = ""
+
+    def _resolve_state_root(self) -> Path:
+        if self._state_dir is not None:
+            return self._state_dir
+        configured = (
+            os.environ.get("SEELE_SERVICE_STATE_DIR")
+            or os.environ.get("HMZPROVER_SEELE_STATE_DIR")
+            or "~/.local/state/hmzprover/seele-services"
+        )
+        return Path(configured).expanduser()
+
+    async def __aenter__(self) -> _StandaloneServiceBridge:
+        svc_dir = self._resolve_state_root() / self.service_name
+        svc_file = svc_dir / "service.json"
+        if not svc_file.is_file():
+            raise RuntimeError(
+                f"Seele service {self.service_name!r} is not published at {svc_file}"
+            )
+        record = json.loads(svc_file.read_text(encoding="utf-8"))
+        if not isinstance(record, dict):
+            raise RuntimeError(
+                f"invalid Seele service metadata for {self.service_name!r}"
+            )
+        endpoint_url = str(
+            record.get("endpoint_url") or record.get("endpoint") or ""
+        ).strip()
+        if not endpoint_url:
+            raise RuntimeError(
+                f"Seele service {self.service_name!r} has no endpoint_url"
+            )
+        if endpoint_url.startswith("unix://"):
+            self.endpoint = endpoint_url
+            return self
+
+        token_file = svc_dir / "token"
+        token = (
+            token_file.read_text(encoding="utf-8").strip()
+            if token_file.is_file()
+            else ""
+        )
+        if not token:
+            self.endpoint = _normalize_cli_endpoint(endpoint_url)
+            return self
+
+        parsed = urlsplit(endpoint_url)
+        if not parsed.hostname or not parsed.port:
+            raise RuntimeError(
+                f"Seele service {self.service_name!r} endpoint missing host/port"
+            )
+        self._upstream_host = parsed.hostname
+        self._upstream_port = parsed.port
+        self._upstream_tls = parsed.scheme in ("https", "wss")
+        self._token = token
+
+        self._server = await asyncio.start_server(
+            self._handle_client, host="127.0.0.1", port=0
+        )
+        sockets = self._server.sockets or []
+        if not sockets:
+            await self.__aexit__(None, None, None)
+            raise RuntimeError("failed to bind local Seele service bridge")
+        bind_host, bind_port = sockets[0].getsockname()[:2]
+        self.endpoint = f"tcp://{bind_host}:{bind_port}"
+
+        try:
+            status, payload = await asyncio.to_thread(
+                _post_lease_sync,
+                host=self._upstream_host,
+                port=self._upstream_port,
+                use_tls=self._upstream_tls,
+                path="/leases/acquire",
+                token=self._token,
+                lease_id=self._lease_id,
+            )
+            if status == 200:
+                self._lease_active = True
+                if isinstance(payload.get("lease_id"), str):
+                    self._lease_id = payload["lease_id"]
+                ttl = float(payload.get("ttl_seconds", 90.0) or 90.0)
+                interval = min(max(ttl / 3.0, 1.0), 25.0)
+                self._hb_task = asyncio.create_task(self._heartbeat_loop(interval))
+            elif status != 404:
+                raise RuntimeError(
+                    f"Seele service {self.service_name!r} rejected lease acquire (HTTP {status})"
+                )
+        except Exception:
+            await self.__aexit__(None, None, None)
+            raise
+
+        return self
+
+    async def _heartbeat_loop(self, interval: float) -> None:
+        while not self._stop_ev.is_set():
+            try:
+                await asyncio.wait_for(self._stop_ev.wait(), timeout=interval)
+                return
+            except TimeoutError:
+                pass
+            with contextlib.suppress(Exception):
+                status, _ = await asyncio.to_thread(
+                    _post_lease_sync,
+                    host=self._upstream_host,
+                    port=self._upstream_port,
+                    use_tls=self._upstream_tls,
+                    path="/leases/heartbeat",
+                    token=self._token,
+                    lease_id=self._lease_id,
+                )
+                if status == 404:
+                    await asyncio.to_thread(
+                        _post_lease_sync,
+                        host=self._upstream_host,
+                        port=self._upstream_port,
+                        use_tls=self._upstream_tls,
+                        path="/leases/acquire",
+                        token=self._token,
+                        lease_id=self._lease_id,
+                    )
+
+    async def _handle_client(
+        self,
+        client_reader: asyncio.StreamReader,
+        client_writer: asyncio.StreamWriter,
+    ) -> None:
+        upstream_writer: asyncio.StreamWriter | None = None
+        try:
+            buf = bytearray()
+            while b"\r\n\r\n" not in buf:
+                chunk = await asyncio.wait_for(client_reader.read(4096), timeout=15.0)
+                if not chunk:
+                    return
+                buf.extend(chunk)
+                if len(buf) > 65536:
+                    return
+
+            sep_idx = buf.index(b"\r\n\r\n")
+            raw_head = bytes(buf[:sep_idx])
+            rest = bytes(buf[sep_idx + 4 :])
+            header_lines = raw_head.split(b"\r\n")
+            lower_lines = [ln.lower() for ln in header_lines[1:]]
+            has_auth = any(ln.startswith(b"authorization:") for ln in lower_lines)
+            is_ws = any(
+                ln.startswith(b"upgrade:") and b"websocket" in ln for ln in lower_lines
+            )
+            out_lines = list(header_lines)
+            if not has_auth:
+                out_lines.append(f"Authorization: Bearer {self._token}".encode("ascii"))
+            if not is_ws:
+                out_lines = [
+                    ln for ln in out_lines if not ln.lower().startswith(b"connection:")
+                ]
+                out_lines.append(b"Connection: close")
+            rewritten = b"\r\n".join(out_lines) + b"\r\n\r\n" + rest
+
+            ssl_ctx = ssl.create_default_context() if self._upstream_tls else None
+            upstream_reader, upstream_writer = await asyncio.open_connection(
+                self._upstream_host, self._upstream_port, ssl=ssl_ctx
+            )
+            upstream_writer.write(rewritten)
+            await upstream_writer.drain()
+
+            async def _pipe(
+                src: asyncio.StreamReader, dst: asyncio.StreamWriter
+            ) -> None:
+                try:
+                    while True:
+                        data = await src.read(65536)
+                        if not data:
+                            break
+                        dst.write(data)
+                        await dst.drain()
+                except OSError:
+                    pass
+                finally:
+                    with contextlib.suppress(Exception):
+                        if dst.can_write_eof():
+                            dst.write_eof()
+
+            await asyncio.gather(
+                _pipe(client_reader, upstream_writer),
+                _pipe(upstream_reader, client_writer),
+            )
+        except (TimeoutError, OSError):
+            pass
+        finally:
+            if upstream_writer is not None:
+                upstream_writer.close()
+                with contextlib.suppress(Exception):
+                    await upstream_writer.wait_closed()
+            client_writer.close()
+            with contextlib.suppress(Exception):
+                await client_writer.wait_closed()
+
+    async def __aexit__(self, *_exc: object) -> None:
+        self._stop_ev.set()
+        if self._hb_task is not None:
+            self._hb_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._hb_task
+            self._hb_task = None
+        if self._lease_active:
+            self._lease_active = False
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(
+                    _post_lease_sync,
+                    host=self._upstream_host,
+                    port=self._upstream_port,
+                    use_tls=self._upstream_tls,
+                    path="/leases/release",
+                    token=self._token,
+                    lease_id=self._lease_id,
+                )
+        if self._server is not None:
+            self._server.close()
+            with contextlib.suppress(Exception):
+                await self._server.wait_closed()
+            self._server = None
+
+
+async def _resolve_tier1_endpoint(spec: str, stack: AsyncExitStack) -> str:
+    """Resolve Tier-1 endpoint specs (``tcp://``, ``unix://``, ``@<file>``, ``@service:<name>``)."""
+    raw = spec.strip()
+    if raw.startswith("@") and parse_service_spec(raw) is None:
+        ep_file = Path(raw[1:]).expanduser()
+        lines = [
+            ln.strip()
+            for ln in ep_file.read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        if not lines:
+            raise ValueError(f"Seele endpoint file is empty: {ep_file}")
+        raw = lines[0]
+
+    service_name = parse_service_spec(raw)
+    if service_name is not None:
+        try:
+            from hmzprover.seele_service.client import (  # type: ignore[import-not-found]
+                SeeleServiceSession,
+            )
+        except ImportError:
+            SeeleServiceSession = None
+
+        if SeeleServiceSession is not None:
+            session = await stack.enter_async_context(SeeleServiceSession(service_name))
+            return str(session.endpoint)
+
+        bridge = await stack.enter_async_context(_StandaloneServiceBridge(service_name))
+        return bridge.endpoint
+
+    return _normalize_cli_endpoint(raw)
+
+
+async def _start_manager(
+    env: ShellEnvMixin,
+    *,
+    endpoint: str | None = None,
+    fallback_endpoint: str = "tcp://127.0.0.1:29500",
+) -> str:
     """Start ``seele manager start`` in the background and return its endpoint."""
     if endpoint:
+        quoted = shlex.quote(endpoint)
         cmd = (
-            f"SEELE_ENDPOINT='{endpoint}' seele manager start >/dev/null 2>&1 & "
+            f"seele manager start --listen {quoted} >.seele_manager.out 2>&1 & "
             "echo $! > .seele_manager.pid"
         )
         await env.exec(["sh", "-c", cmd])
@@ -352,11 +731,14 @@ async def _start_manager(env: ShellEnvMixin, *, endpoint: str | None = None) -> 
         [
             "sh",
             "-c",
-            "seele manager start --json >.seele_manager.out 2>&1 & "
+            "seele manager start --listen tcp://0.0.0.0:29500 >.seele_manager.out 2>&1 & "
             "echo $! > .seele_manager.pid; "
             "cat .seele_manager.out 2>/dev/null || true",
         ]
     )
+    match = _ENDPOINT_RE.search(f"{res.stdout}\n{res.stderr}")
+    if match:
+        return match.group(1)
     if res.stdout.strip():
         try:
             data = json.loads(res.stdout.splitlines()[0])
@@ -364,15 +746,14 @@ async def _start_manager(env: ShellEnvMixin, *, endpoint: str | None = None) -> 
                 return str(data["endpoint"])
         except json.JSONDecodeError:
             pass
-    return "tcp://127.0.0.1:4096"
+    return fallback_endpoint
 
 
 async def _start_worker(env: ShellEnvMixin, *, endpoint: str, index: int = 0) -> None:
     """Start ``seele worker start --join <endpoint>`` in the background."""
     pid_file = f".seele_worker_{index}.pid"
-    cmd = (
-        f"seele worker start --join '{endpoint}' >/dev/null 2>&1 & echo $! > {pid_file}"
-    )
+    quoted = shlex.quote(endpoint)
+    cmd = f"seele worker start --join {quoted} >/dev/null 2>&1 & echo $! > {pid_file}"
     await env.exec(["sh", "-c", cmd])
 
 
@@ -404,24 +785,29 @@ async def open_seele(
 ) -> AsyncIterator[SeeleClient]:
     """Bootstrap and tear down a Seele runtime across the 4 zero-config tiers.
 
-    - Tier 1 (``existing``): Use explicit ``endpoint`` or ``SEELE_ENDPOINT``.
+    - Tier 1 (``existing``): Use explicit ``endpoint`` or ``SEELE_ENDPOINT``
+      (including ``@service:<name>`` shared-service bridges and ``@<file>``).
     - Tier 2 (``pool``): Acquire 1 manager + ``workers`` worker nodes from ``seele_pool``.
     - Tier 3 (``node``): Start manager + worker inside the single ``seele`` node.
     - Tier 4 (``local``): Start ephemeral manager (``unix://`` socket) + worker inside
       ``workspace.derive_scratch("seele")``.
     """
-    resolved_endpoint = (endpoint or os.environ.get("SEELE_ENDPOINT") or "").strip()
+    configured_endpoint = (endpoint or os.environ.get("SEELE_ENDPOINT") or "").strip()
 
-    # Tier 1: Existing cluster
-    if resolved_endpoint:
-        yield SeeleClient(
-            workspace,
-            endpoint=resolved_endpoint,
-            account=account,
-            tier="existing",
-            max_infra_retries=max_infra_retries,
-            retry_delay_seconds=retry_delay_seconds,
-        )
+    # Tier 1: Existing cluster (URL, @<file>, or @service:<name>)
+    if configured_endpoint:
+        async with AsyncExitStack() as stack:
+            resolved_endpoint = await _resolve_tier1_endpoint(
+                configured_endpoint, stack
+            )
+            yield SeeleClient(
+                workspace,
+                endpoint=resolved_endpoint,
+                account=account,
+                tier="existing",
+                max_infra_retries=max_infra_retries,
+                retry_delay_seconds=retry_delay_seconds,
+            )
         return
 
     # Tier 2: Multi-node EnvPool cluster
@@ -451,7 +837,7 @@ async def open_seele(
 
     # Tier 3: Single SeeleNode
     if seele is not None:
-        node_endpoint = await _start_manager(seele)
+        node_endpoint = await _start_manager(seele, endpoint="tcp://127.0.0.1:29500")
         try:
             for idx in range(max(1, workers)):
                 await _start_worker(seele, endpoint=node_endpoint, index=idx)
