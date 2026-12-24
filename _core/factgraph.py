@@ -52,6 +52,9 @@ _EXTERNAL_IMPORT_ROOTS: frozenset[str] = frozenset(
         "Plausible",
         "Cli",
         "Danus",
+        "LeanPool",
+        "CFSG",
+        "Stacks",
     }
 )
 _EXCLUDED_WORKSPACE_LIBS: frozenset[str] = frozenset(

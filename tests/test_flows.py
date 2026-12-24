@@ -374,3 +374,341 @@ async def test_isolated_human_summary_and_write_paper_subflows() -> None:
     # Confirm files exist in FactGraph & workspace
     facts = await FactGraph(EnvFS(ws_driver)).active_facts()  # type: ignore[arg-type]
     assert len(facts) == 1
+
+
+async def test_mcp_tools_across_run_coroutine_threadsafe_background_threads() -> None:
+    """Regression test for live danus_ds bug: Toolbox calls tools via run_coroutine_threadsafe."""
+    import asyncio
+    import threading
+
+    from hmz.runtime.flowing.viewing import CALLING
+
+    from _seele.runtime import SeeleClient
+    from _workflows.tools import (
+        FACT_REVOKE_TOOL,
+        FACT_SEARCH_TOOL,
+        FACT_SUBMIT_TOOL,
+        GM_SEARCH_TOOL,
+        MAIN_GM_ADD_TOOL,
+        SEELE_SEARCH_TOOL,
+        WORKER_GM_ADD_TOOL,
+        DanusRuntimeContext,
+        FactRevokeInput,
+        FactSearchInput,
+        FactSubmitInput,
+        GmAddInput,
+        GmSearchInput,
+        SeeleSearchInput,
+        bind_author,
+        bind_runtime_context,
+    )
+
+    class _LoopShellAdapter:
+        async def exec(self, argv: list[str], **_kw: Any) -> ExecResult:
+            if "seele" in argv and "build" in argv:
+                target = argv[-1]
+                return ExecResult(
+                    0,
+                    json.dumps(
+                        {
+                            "status": "ok",
+                            "modules": [
+                                {"name": target, "state": "built", "messages": []}
+                            ],
+                            "files": [{"file": target, "status": "built"}],
+                        }
+                    ),
+                    "",
+                )
+            if "seele" in argv and "search" in argv:
+                return ExecResult(
+                    0,
+                    json.dumps(
+                        {
+                            "results": [
+                                {
+                                    "name": "Nat.add_zero",
+                                    "module": "Mathlib.Data.Nat.Basic",
+                                    "source": "mathlib",
+                                    "signature": "∀ n : Nat, n + 0 = n",
+                                    "score": 8.2,
+                                }
+                            ]
+                        }
+                    ),
+                    "",
+                )
+            return ExecResult(0, "", "")
+
+    class _DictFS:
+        def __init__(self) -> None:
+            self.store: dict[str, str] = {}
+
+        async def read_text(self, path: str) -> str | None:
+            return self.store.get(path)
+
+        async def write_text(self, path: str, content: str) -> None:
+            self.store[path] = content
+
+        async def delete(self, path: str) -> None:
+            for k in [k for k in self.store if k == path or k.startswith(path + "/")]:
+                self.store.pop(k, None)
+
+        async def exists(self, path: str) -> bool:
+            return path in self.store
+
+    fs = _DictFS()
+    fact_graph = FactGraph(fs)  # type: ignore[arg-type]
+    global_memory = GlobalMemory(fs)  # type: ignore[arg-type]
+    seele = SeeleClient(
+        _LoopShellAdapter(),  # type: ignore[arg-type]
+        endpoint="tcp://127.0.0.1:29500",
+        account="danus_ds",
+        tier="existing",
+        exclude_same_problem="direct_summand",
+    )
+    runtime_ctx = DanusRuntimeContext(
+        problem_id="danus_ds",
+        fact_graph=fact_graph,
+        global_memory=global_memory,
+        seele=seele,
+    )
+
+    loop = asyncio.get_running_loop()
+    fake_call_node = object()
+
+    def _call_from_toolbox_thread(coro_factory: Any, *, with_calling: bool) -> Any:
+        """Simulate hmz Toolbox (humanize-tool OS thread -> run_coroutine_threadsafe)."""
+        box: dict[str, Any] = {}
+
+        async def _as_flow_wrapper() -> Any:
+            if with_calling:
+                tok = CALLING.set(fake_call_node)  # type: ignore[arg-type]
+                try:
+                    return await coro_factory()
+                finally:
+                    CALLING.reset(tok)
+            return await coro_factory()
+
+        def _thread_main() -> None:
+            # Fresh OS thread has an empty contextvars.Context, identical to Toolbox!
+            fut = asyncio.run_coroutine_threadsafe(_as_flow_wrapper(), loop)
+            try:
+                box["res"] = fut.result(timeout=10.0)
+            except BaseException as exc:
+                box["err"] = exc
+
+        t = threading.Thread(target=_thread_main, name="humanize-tool-sim")
+        t.start()
+        t.join(timeout=10.0)
+        if "err" in box:
+            raise box["err"]
+        return box["res"]
+
+    call_tok = CALLING.set(fake_call_node)  # type: ignore[arg-type]
+    try:
+        with bind_runtime_context(runtime_ctx, author="main"):
+            # 1. MainAgent gm_add from background thread attributes to 'main' without explicit author
+            gm_main = await asyncio.to_thread(
+                _call_from_toolbox_thread,
+                lambda: MAIN_GM_ADD_TOOL.call(
+                    GmAddInput(
+                        kind="master_guidance",
+                        title="Round 0 plan",
+                        body="Prove helper lemmas via fact_submit.",
+                    )
+                ),
+                with_calling=True,
+            )
+            assert gm_main["author"] == "main"
+
+            # 2. 8 concurrent workers calling seele_search + gm_add + fact_submit via background threads
+            async def _worker_sim(idx: int) -> dict[str, Any]:
+                wid = f"worker-{idx}"
+                with bind_author(wid):
+                    hits = await asyncio.to_thread(
+                        _call_from_toolbox_thread,
+                        lambda: SEELE_SEARCH_TOOL.call(
+                            SeeleSearchInput(query="add_zero", limit=5)
+                        ),
+                        with_calling=(idx % 2 == 0),
+                    )
+                    assert hits and hits[0]["name"] == "Nat.add_zero"
+                    return await asyncio.to_thread(
+                        _call_from_toolbox_thread,
+                        lambda w=wid, i=idx: FACT_SUBMIT_TOOL.call(
+                            FactSubmitInput(
+                                author=w,
+                                theorem_name=f"lem_{i}",
+                                statement=f"{i} = {i}",
+                                proof="rfl",
+                                is_target=(i == 8),
+                            )
+                        ),
+                        with_calling=(idx % 2 == 0),
+                    )
+
+            outcomes = await asyncio.gather(*(_worker_sim(i) for i in range(1, 9)))
+            assert all(o["accepted"] is True for o in outcomes)
+
+            # Verify all 8 Danus/F_<fact_id>.lean files exist in FactGraph!
+            danus_lean_files = [
+                p for p in fs.store if p.startswith("Danus/F_") and p.endswith(".lean")
+            ]
+            assert len(danus_lean_files) == 8
+
+            # 3. fact_search + gm_search + fact_revoke also work over background thread
+            found_facts = await asyncio.to_thread(
+                _call_from_toolbox_thread,
+                lambda: FACT_SEARCH_TOOL.call(FactSearchInput(query="lem_1")),
+                with_calling=True,
+            )
+            assert len(found_facts) >= 1
+            gm_hits = await asyncio.to_thread(
+                _call_from_toolbox_thread,
+                lambda: GM_SEARCH_TOOL.call(GmSearchInput(query="helper lemmas")),
+                with_calling=False,
+            )
+            assert len(gm_hits) >= 1
+            rev = await asyncio.to_thread(
+                _call_from_toolbox_thread,
+                lambda fid=outcomes[0]["fact_id"]: FACT_REVOKE_TOOL.call(
+                    FactRevokeInput(fact_id=fid, reason="superseded")
+                ),
+                with_calling=True,
+            )
+            assert rev["count"] == 1
+            await WORKER_GM_ADD_TOOL.call(
+                GmAddInput(
+                    kind="conclusion",
+                    title="Worker note",
+                    body="Verified all 8 facts.",
+                )
+            )
+    finally:
+        CALLING.reset(call_tok)
+
+    # Outside bind_runtime_context, _require_ctx() cleanly rejects unbound calls
+    with pytest.raises(RuntimeError, match="DanusRuntimeContext is not bound"):
+        await FACT_SEARCH_TOOL.call(FactSearchInput(query="lem_1"))
+
+
+async def test_online_websearch_deny_paths_and_anti_copy_guard_in_research_flow() -> (
+    None
+):
+    from hmz.flows import Access, Permission
+
+    from _workflows.tools import (
+        AuthorAgent,
+        MainAgent,
+        OracleAgent,
+        SummarizerAgent,
+        WorkerAgent,
+    )
+
+    for role_cls in (
+        WorkerAgent,
+        MainAgent,
+        OracleAgent,
+        AuthorAgent,
+        SummarizerAgent,
+    ):
+        assert role_cls._permission.network is True
+
+    narrowed_worker = WorkerAgent.with_deny_paths("/opt/sibling_ds", "./Challenge.lean")
+    w_perm = narrowed_worker._permission
+    assert w_perm.network is True
+    assert w_perm.access("/opt/sibling_ds") == Access.NONE
+    assert w_perm.access(".") == Access.WRITE
+    assert w_perm.access("./Challenge.lean") == Access.NONE
+    assert Permission(preset="workspace-write", network=True).covers(w_perm)
+
+    ro_perm = MainAgent.permission_for(deny_paths=("/opt/sibling_ds",))
+    assert ro_perm.network is True
+    assert ro_perm.access("/opt/sibling_ds") == Access.NONE
+    assert ro_perm.access(".") == Access.READ
+    assert Permission(preset="read-only", network=True).covers(ro_perm)
+
+    def _filtered_seele_cmd(cmd: Any, _env: Any) -> ExecResult:
+        argv = cmd.split() if isinstance(cmd, str) else list(cmd)
+        if "seele" in argv and "build" in argv:
+            target = argv[-1]
+            return ExecResult(
+                0,
+                json.dumps(
+                    {
+                        "status": "ok",
+                        "modules": [{"name": target, "state": "built", "messages": []}],
+                        "files": [{"file": target, "status": "built"}],
+                    }
+                ),
+                "",
+            )
+        if "seele" in argv and "search" in argv:
+            return ExecResult(
+                0,
+                json.dumps(
+                    {
+                        "results": [
+                            {
+                                "name": "DirectSummand.cheat",
+                                "module": "DirectSummand.Solution",
+                                "source": "library",
+                                "signature": "theorem direct_summand : True",
+                                "score": 9.9,
+                            },
+                            {
+                                "name": "IsRegularRing.ok",
+                                "module": "Mathlib.RingTheory.Regular",
+                                "source": "mathlib",
+                                "signature": "lemma IsRegularRing.ok : True",
+                                "score": 8.5,
+                            },
+                        ]
+                    }
+                ),
+                "",
+            )
+        return ExecResult(0, "", "")
+
+    async def _worker_check(prompt: str, *, session: Any, **_: Any) -> str:
+        assert "ANTI_SAME_PROBLEM_LEAN_GUARD:" in prompt
+        assert "do NOT create uncoordinated scratch `.lean` files" in prompt
+        raw_hits = json.loads(
+            await session.use("seele_search", {"query": "direct_summand", "limit": 5})
+        )
+        assert [h["name"] for h in raw_hits] == ["IsRegularRing.ok"]
+        await session.use(
+            "fact_submit",
+            {
+                "author": "worker-1",
+                "theorem_name": "ds_target",
+                "statement": "True",
+                "proof": "trivial",
+                "is_target": True,
+            },
+        )
+        return "Proved cleanly via FactGraph."
+
+    res = await run_fake(
+        danus_flow.research,
+        "Prove Direct Summand.",
+        agents={
+            "main": FakeAgentDriver(reply="Plan.", capabilities=(FakeToolAgentMixin,)),
+            "worker": FakeAgentDriver(
+                reply=_worker_check, capabilities=(FakeToolAgentMixin,)
+            ),
+        },
+        local=FakeEnvDriver(run=_filtered_seele_cmd),
+        params={
+            "project_id": "ds_clean",
+            "max_rounds": 1,
+            "worker_count": 1,
+            "seele_endpoint": "tcp://127.0.0.1:29500",
+            "outworlder_interval": 0,
+            "exclude_same_problem": "direct_summand",
+            "deny_paths": "/opt/sibling_ds, ./Challenge.lean",
+        },
+    )
+    assert res["status"] == "solved"
+    assert len(res["target_fact_ids"]) == 1

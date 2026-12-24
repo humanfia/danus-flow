@@ -24,7 +24,7 @@ from hmz.flows import (
     Outworlder,
     flow,
 )
-from pydantic import Field
+from pydantic import Field, field_validator
 
 from _seele.runtime import SeeleNode, SeeleNodePool, Workspace
 from _workflows.authoring import run_human_summary, run_write_paper
@@ -35,7 +35,20 @@ from _workflows.tools import (
     OracleAgent,
     SummarizerAgent,
     WorkerAgent,
+    narrow_agent_deny_paths,
+    permission_with_deny_paths,
 )
+
+
+def _parse_str_tuple(raw: Any) -> tuple[str, ...]:
+    if raw is None or raw == "":
+        return ()
+    if isinstance(raw, str):
+        return tuple(part.strip() for part in raw.split(",") if part.strip())
+    if isinstance(raw, list | tuple | set):
+        return tuple(str(part).strip() for part in raw if str(part).strip())
+    raise ValueError(f"expected comma-separated string or sequence, got {raw!r}")
+
 
 # ---------------------------------------------------------------------------
 # Entry 1: Research Swarm (`danus_flow:research`)
@@ -119,6 +132,29 @@ class ResearchParams(FlowParams):
         le=100,
         description="Rounds between optional Outworlder progress/steering check-ins (0 disables).",
     )
+    exclude_sources: tuple[str, ...] = Field(
+        default=(),
+        description=(
+            "Optional Seele search source/dataset/module patterns to filter out "
+            "while keeping online WebSearch enabled."
+        ),
+    )
+    exclude_same_problem: str = Field(
+        default="",
+        description=(
+            "Optional benchmark problem slug/name filtered from seele_search "
+            "to prevent same-problem Lean copying while keeping WebSearch enabled."
+        ),
+    )
+    deny_paths: tuple[str, ...] = Field(
+        default=(),
+        description="Optional host/workspace paths hidden from agents while keeping network=True.",
+    )
+
+    @field_validator("exclude_sources", "deny_paths", mode="before")
+    @classmethod
+    def _coerce_tuples(cls, value: Any) -> tuple[str, ...]:
+        return _parse_str_tuple(value)
 
 
 @flow(
@@ -158,6 +194,9 @@ async def research(
         seele_workers=params.seele_workers,
         max_infra_retries=params.max_infra_retries,
         outworlder_interval=params.outworlder_interval,
+        exclude_sources=params.exclude_sources,
+        exclude_same_problem=params.exclude_same_problem,
+        deny_paths=params.deny_paths,
     )
 
 
@@ -191,6 +230,15 @@ class WritePaperParams(FlowParams):
         default="paper/main.tex",
         description="Workspace-relative output path for the generated LaTeX manuscript.",
     )
+    deny_paths: tuple[str, ...] = Field(
+        default=(),
+        description="Optional host/workspace paths hidden from AuthorAgent while keeping network=True.",
+    )
+
+    @field_validator("deny_paths", mode="before")
+    @classmethod
+    def _coerce_deny_paths(cls, value: Any) -> tuple[str, ...]:
+        return _parse_str_tuple(value)
 
 
 @flow(
@@ -211,7 +259,7 @@ async def write_paper(
     """Render the verified FactGraph closure into a LaTeX manuscript citing Lean certificates."""
     return await run_write_paper(
         task,
-        author=agents["author"],
+        author=narrow_agent_deny_paths(agents["author"], params.deny_paths),
         workspace=envs["workspace"],
         ctx=ctx,
         title=params.title,
@@ -239,6 +287,15 @@ class HumanSummaryParams(FlowParams):
         default="reports/human_summary.md",
         description="Workspace-relative output path for the scrubbed mathematical summary.",
     )
+    deny_paths: tuple[str, ...] = Field(
+        default=(),
+        description="Optional host/workspace paths hidden from SummarizerAgent while keeping network=True.",
+    )
+
+    @field_validator("deny_paths", mode="before")
+    @classmethod
+    def _coerce_deny_paths(cls, value: Any) -> tuple[str, ...]:
+        return _parse_str_tuple(value)
 
 
 @flow(
@@ -259,7 +316,7 @@ async def human_summary(
     """Produce a clean human-readable mathematical summary with zero swarm leakage."""
     return await run_human_summary(
         task,
-        summarizer=agents["summarizer"],
+        summarizer=narrow_agent_deny_paths(agents["summarizer"], params.deny_paths),
         workspace=envs["workspace"],
         ctx=ctx,
         output_path=params.output_path,
@@ -285,6 +342,8 @@ __all__ = [
     "WritePaperAgents",
     "WritePaperParams",
     "human_summary",
+    "narrow_agent_deny_paths",
+    "permission_with_deny_paths",
     "research",
     "write_paper",
 ]

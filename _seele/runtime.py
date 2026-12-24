@@ -37,7 +37,7 @@ from hmz.flows import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Sequence
 
 
 class Workspace(LocalEnv, ShellEnvMixin, FilesEnvMixin, ScratchDirEnvMixin):
@@ -58,6 +58,11 @@ SeeleModuleState = Literal["built", "cached", "failed", "infra"]
 STANDARD_LEAN_AXIOMS: frozenset[str] = frozenset(
     {"propext", "Classical.choice", "Quot.sound"}
 )
+PROTECTED_SEARCH_SOURCES: frozenset[str] = frozenset(
+    {"mathlib", "core", "std", "init", "batteries", "lean4"}
+)
+_CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
 
 _SORRY_RE = re.compile(
     r"(?:declaration uses [`'\"]?sorry[`'\"]?|\bsorryAx\b|\buses sorry\b|\badmit\b)",
@@ -315,6 +320,87 @@ def _unwrap_search_hits(payload: Any) -> list[dict[str, Any]]:
     return hits
 
 
+def _normalize_problem_tokens(text: str) -> str:
+    decamel = _CAMEL_BOUNDARY_RE.sub("_", text)
+    return "_".join(tok for tok in _TOKEN_SPLIT_RE.split(decamel.lower()) if tok)
+
+
+def build_excluded_sources(
+    *,
+    exclude_same_problem: str = "",
+    exclude_sources: Sequence[str] = (),
+) -> tuple[str, ...]:
+    """Normalize benchmark anti-same-problem Seele search exclusion patterns."""
+    seen: list[str] = []
+    for raw in (*exclude_sources, exclude_same_problem):
+        cleaned = str(raw or "").strip()
+        if cleaned and cleaned not in seen:
+            seen.append(cleaned)
+    return tuple(seen)
+
+
+def _hit_matches_exclusion(
+    item: dict[str, Any],
+    *,
+    patterns: tuple[str, ...],
+    own_account: str = "",
+) -> bool:
+    if not patterns:
+        return False
+    source_raw = str(item.get("source") or "").strip().lower()
+    dataset_raw = str(item.get("dataset") or "").strip().lower()
+    meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+    hit_account = str(
+        item.get("account") or meta.get("account") or ""  # type: ignore[union-attr]
+    ).strip()
+
+    # Always preserve standard Mathlib / Lean core hits and the current run's own build index.
+    is_protected_library = (
+        source_raw in PROTECTED_SEARCH_SOURCES
+        or dataset_raw in PROTECTED_SEARCH_SOURCES
+    )
+    if (
+        own_account
+        and hit_account == own_account
+        and source_raw in ("build", "library", "")
+    ):
+        return False
+
+    source_fields = [
+        str(item.get(k) or "")
+        for k in ("source", "dataset", "account", "origin", "collection")
+    ]
+    if isinstance(meta, dict):
+        source_fields.extend(
+            str(meta.get(k) or "")
+            for k in ("source", "dataset", "account", "repo", "project", "package")
+        )
+    ident_fields = (
+        []
+        if is_protected_library
+        else [
+            str(item.get(k) or "")
+            for k in ("module", "name", "project", "package", "repo", "file", "path")
+        ]
+    )
+
+    haystacks_raw = [s.lower() for s in (*source_fields, *ident_fields) if s]
+    haystacks_norm = [
+        norm
+        for s in (*source_fields, *ident_fields)
+        if (norm := _normalize_problem_tokens(s))
+    ]
+
+    for pat in patterns:
+        pat_low = pat.lower()
+        pat_norm = _normalize_problem_tokens(pat)
+        if pat_low and any(pat_low in h for h in haystacks_raw):
+            return True
+        if len(pat_norm) >= 3 and any(pat_norm in h for h in haystacks_norm):
+            return True
+    return False
+
+
 class SeeleClient:
     """Typed async client wrapping ``seele build`` and ``seele search``."""
 
@@ -327,6 +413,8 @@ class SeeleClient:
         tier: SeeleTier,
         max_infra_retries: int = 2,
         retry_delay_seconds: float = 0.05,
+        exclude_sources: Sequence[str] = (),
+        exclude_same_problem: str = "",
     ) -> None:
         self.exec_env = exec_env
         self.endpoint = endpoint
@@ -334,6 +422,35 @@ class SeeleClient:
         self.tier = tier
         self.max_infra_retries = max(0, max_infra_retries)
         self.retry_delay_seconds = max(0.0, retry_delay_seconds)
+        self.exclude_sources: tuple[str, ...] = tuple(
+            str(s).strip() for s in exclude_sources if str(s).strip()
+        )
+        self.exclude_same_problem = exclude_same_problem.strip()
+
+    @property
+    def effective_excluded_sources(self) -> tuple[str, ...]:
+        return build_excluded_sources(
+            exclude_same_problem=self.exclude_same_problem,
+            exclude_sources=self.exclude_sources,
+        )
+
+    def shell_env_assignment(self) -> str:
+        """Return ``SEELE_ENDPOINT=... SEELE_ACCOUNT=...`` for shell prompts."""
+        parts = [f"SEELE_ENDPOINT={self.endpoint}"]
+        if self.account:
+            parts.append(f"SEELE_ACCOUNT={self.account}")
+        return " ".join(parts)
+
+    def anti_copy_prompt_notice(self) -> str:
+        """Prompt guard keeping online literature search ON while forbidding same-problem Lean copying."""
+        patterns = self.effective_excluded_sources
+        if not patterns:
+            return ""
+        return (
+            "ANTI_SAME_PROBLEM_LEAN_GUARD: Online mathematical literature search (arXiv, "
+            "Stacks Project, MathOverflow) is enabled, but NEVER copy or quote Lean code "
+            f"from same-problem Seele sources matching {list(patterns)}.\n"
+        )
 
     def _env_prefix(self) -> list[str]:
         return [
@@ -366,14 +483,27 @@ class SeeleClient:
                 await asyncio.sleep(self.retry_delay_seconds)
         return last_result
 
-    async def search(self, query: str, *, limit: int = 10) -> list[SeeleSearchHit]:
+    async def search(
+        self,
+        query: str,
+        *,
+        limit: int = 10,
+        exclude_sources: Sequence[str] = (),
+        exclude_same_problem: str = "",
+    ) -> list[SeeleSearchHit]:
         """Run ``seele search -k <limit> --json -- <query>`` across mathlib and account library."""
+        want_k = max(1, limit)
+        patterns = build_excluded_sources(
+            exclude_same_problem=exclude_same_problem or self.exclude_same_problem,
+            exclude_sources=(*self.exclude_sources, *exclude_sources),
+        )
+        fetch_k = min(max(want_k * 4, want_k + 20), 100) if patterns else want_k
         argv = [
             *self._env_prefix(),
             "seele",
             "search",
             "-k",
-            str(max(1, limit)),
+            str(fetch_k),
             "--json",
             "--",
             query,
@@ -385,7 +515,14 @@ class SeeleClient:
             payload = json.loads(res.stdout)
         except json.JSONDecodeError:
             return []
-        return [SeeleSearchHit.from_dict(x) for x in _unwrap_search_hits(payload)]
+        filtered = [
+            x
+            for x in _unwrap_search_hits(payload)
+            if not _hit_matches_exclusion(
+                x, patterns=patterns, own_account=self.account
+            )
+        ]
+        return [SeeleSearchHit.from_dict(x) for x in filtered[:want_k]]
 
 
 def parse_service_spec(spec: str) -> str | None:
@@ -782,6 +919,8 @@ async def open_seele(
     workers: int = 1,
     max_infra_retries: int = 2,
     retry_delay_seconds: float = 0.05,
+    exclude_sources: Sequence[str] = (),
+    exclude_same_problem: str = "",
 ) -> AsyncIterator[SeeleClient]:
     """Bootstrap and tear down a Seele runtime across the 4 zero-config tiers.
 
@@ -807,6 +946,8 @@ async def open_seele(
                 tier="existing",
                 max_infra_retries=max_infra_retries,
                 retry_delay_seconds=retry_delay_seconds,
+                exclude_sources=exclude_sources,
+                exclude_same_problem=exclude_same_problem,
             )
         return
 
@@ -828,6 +969,8 @@ async def open_seele(
                     tier="pool",
                     max_infra_retries=max_infra_retries,
                     retry_delay_seconds=retry_delay_seconds,
+                    exclude_sources=exclude_sources,
+                    exclude_same_problem=exclude_same_problem,
                 )
             finally:
                 for node in worker_nodes:
@@ -848,6 +991,8 @@ async def open_seele(
                 tier="node",
                 max_infra_retries=max_infra_retries,
                 retry_delay_seconds=retry_delay_seconds,
+                exclude_sources=exclude_sources,
+                exclude_same_problem=exclude_same_problem,
             )
         finally:
             await _stop_daemons(seele)
@@ -869,6 +1014,8 @@ async def open_seele(
                 tier="local",
                 max_infra_retries=max_infra_retries,
                 retry_delay_seconds=retry_delay_seconds,
+                exclude_sources=exclude_sources,
+                exclude_same_problem=exclude_same_problem,
             )
         finally:
             await _stop_daemons(scratch)

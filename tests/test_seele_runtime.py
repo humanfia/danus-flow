@@ -298,3 +298,71 @@ async def test_open_seele_native_service_spec_bridge_and_leases(
     finally:
         gateway.close()
         await gateway.wait_closed()
+
+
+async def test_seele_search_exclude_same_problem_and_sources_preserves_mathlib() -> (
+    None
+):
+    raw_payload = [
+        {
+            "query": "derived_direct_summand regular ring",
+            "verdict": "ok",
+            "hits": [
+                {
+                    "name": "Submission.derived_direct_summand",
+                    "module": "DirectSummand.Submission",
+                    "statement": "theorem derived_direct_summand : True",
+                    "source": "library",
+                    "dataset": "open_problems",
+                    "score": 9.9,
+                },
+                {
+                    "name": "direct_summand_leak",
+                    "module": "External.Bench",
+                    "statement": "theorem direct_summand_leak : True",
+                    "source": "external-bench",
+                    "dataset": "external-bench",
+                    "score": 9.5,
+                },
+                {
+                    "name": "IsRegularRing.direct_summand_helper",
+                    "module": "Mathlib.RingTheory.Regular.IsRegularRing",
+                    "statement": "lemma IsRegularRing.direct_summand_helper : True",
+                    "source": "mathlib",
+                    "dataset": "mathlib",
+                    "score": 8.7,
+                },
+                {
+                    "name": "Danus.F_1234.local_lem",
+                    "module": "Danus.F_1234",
+                    "statement": "lemma local_lem : True",
+                    "source": "build",
+                    "dataset": "build",
+                    "metadata": {"account": "danus_ds"},
+                    "score": 8.4,
+                },
+            ],
+        }
+    ]
+    env = _FakeShellEnv(
+        handler=lambda _argv: ExecResult(
+            returncode=0, stdout=json.dumps(raw_payload), stderr=""
+        )
+    )
+    client = SeeleClient(
+        env,  # type: ignore[arg-type]
+        endpoint="tcp://127.0.0.1:29500",
+        account="danus_ds",
+        tier="existing",
+        exclude_sources=("external-bench",),
+        exclude_same_problem="direct_summand",
+    )
+    hits = await client.search("derived_direct_summand regular ring", limit=2)
+    assert "-k" in env.commands[0]
+    k_idx = env.commands[0].index("-k")
+    assert int(env.commands[0][k_idx + 1]) == 22
+    assert [h.name for h in hits] == [
+        "IsRegularRing.direct_summand_helper",
+        "Danus.F_1234.local_lem",
+    ]
+    assert "direct_summand" in client.anti_copy_prompt_notice()

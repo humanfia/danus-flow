@@ -107,7 +107,8 @@ class GlobalMemory:
         self._lock = asyncio.Lock()
 
     async def all_entries(self) -> list[GlobalMemoryEntry]:
-        raw = await self._fs.read_text(self.ENTRIES_PATH)
+        async with self._lock:
+            raw = await self._fs.read_text(self.ENTRIES_PATH)
         if not raw:
             return []
         entries: list[GlobalMemoryEntry] = []
