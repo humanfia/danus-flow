@@ -26,7 +26,13 @@ from hmz.flows import (
 )
 from pydantic import Field, field_validator
 
-from _seele.runtime import SeeleNode, SeeleNodePool, Workspace
+from _seele.runtime import (
+    SeeleNode,
+    SeeleNodePool,
+    StockCompatMode,
+    Workspace,
+    normalize_stock_compat,
+)
 from _workflows.authoring import run_human_summary, run_write_paper
 from _workflows.research import run_research
 from _workflows.tools import (
@@ -150,11 +156,23 @@ class ResearchParams(FlowParams):
         default=(),
         description="Optional host/workspace paths hidden from agents while keeping network=True.",
     )
+    stock_compat: StockCompatMode = Field(
+        default="auto",
+        description=(
+            "Stock Lean compatibility verification mode ('auto', 'scheme_c_v3', or 'off'; "
+            "overridden by SEELE_STOCK_COMPAT when 'auto')."
+        ),
+    )
 
     @field_validator("exclude_sources", "deny_paths", mode="before")
     @classmethod
     def _coerce_tuples(cls, value: Any) -> tuple[str, ...]:
         return _parse_str_tuple(value)
+
+    @field_validator("stock_compat", mode="before")
+    @classmethod
+    def _coerce_stock_compat(cls, value: Any) -> StockCompatMode:
+        return normalize_stock_compat(None if value is None else str(value))
 
 
 @flow(
@@ -197,6 +215,7 @@ async def research(
         exclude_sources=params.exclude_sources,
         exclude_same_problem=params.exclude_same_problem,
         deny_paths=params.deny_paths,
+        stock_compat=params.stock_compat,
     )
 
 
@@ -234,11 +253,23 @@ class WritePaperParams(FlowParams):
         default=(),
         description="Optional host/workspace paths hidden from AuthorAgent while keeping network=True.",
     )
+    stock_compat: StockCompatMode = Field(
+        default="auto",
+        description=(
+            "Stock Lean compatibility mode ('auto', 'scheme_c_v3', or 'off'; "
+            "overridden by SEELE_STOCK_COMPAT when 'auto')."
+        ),
+    )
 
     @field_validator("deny_paths", mode="before")
     @classmethod
     def _coerce_deny_paths(cls, value: Any) -> tuple[str, ...]:
         return _parse_str_tuple(value)
+
+    @field_validator("stock_compat", mode="before")
+    @classmethod
+    def _coerce_stock_compat(cls, value: Any) -> StockCompatMode:
+        return normalize_stock_compat(None if value is None else str(value))
 
 
 @flow(
@@ -264,6 +295,7 @@ async def write_paper(
         ctx=ctx,
         title=params.title,
         output_path=params.output_path,
+        stock_compat=params.stock_compat,
     )
 
 
@@ -291,11 +323,23 @@ class HumanSummaryParams(FlowParams):
         default=(),
         description="Optional host/workspace paths hidden from SummarizerAgent while keeping network=True.",
     )
+    stock_compat: StockCompatMode = Field(
+        default="auto",
+        description=(
+            "Stock Lean compatibility mode ('auto', 'scheme_c_v3', or 'off'; "
+            "overridden by SEELE_STOCK_COMPAT when 'auto')."
+        ),
+    )
 
     @field_validator("deny_paths", mode="before")
     @classmethod
     def _coerce_deny_paths(cls, value: Any) -> tuple[str, ...]:
         return _parse_str_tuple(value)
+
+    @field_validator("stock_compat", mode="before")
+    @classmethod
+    def _coerce_stock_compat(cls, value: Any) -> StockCompatMode:
+        return normalize_stock_compat(None if value is None else str(value))
 
 
 @flow(
@@ -320,6 +364,7 @@ async def human_summary(
         workspace=envs["workspace"],
         ctx=ctx,
         output_path=params.output_path,
+        stock_compat=params.stock_compat,
     )
 
 
@@ -336,6 +381,7 @@ __all__ = [
     "ResearchPools",
     "SeeleNode",
     "SeeleNodePool",
+    "StockCompatMode",
     "SummarizerAgent",
     "WorkerAgent",
     "Workspace",

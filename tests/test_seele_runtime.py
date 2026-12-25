@@ -446,3 +446,343 @@ async def test_open_seele_service_spec_falls_back_to_standalone_bridge_when_sand
     finally:
         gateway.close()
         await gateway.wait_closed()
+
+
+def test_stock_compat_resolution_auto_service_and_env_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from _seele.runtime import normalize_stock_compat
+
+    monkeypatch.delenv("SEELE_STOCK_COMPAT", raising=False)
+    env = _FakeShellEnv()
+
+    offline_auto = SeeleClient(
+        env,  # type: ignore[arg-type]
+        endpoint="tcp://127.0.0.1:29500",
+        account="proj",
+        tier="existing",
+        stock_compat="auto",
+    )
+    assert offline_auto.effective_stock_compat == "off"
+
+    svc_auto = SeeleClient(
+        env,  # type: ignore[arg-type]
+        endpoint="@service:seele-service-default",
+        account="proj",
+        tier="existing",
+        stock_compat="auto",
+    )
+    assert svc_auto.effective_stock_compat == "scheme_c_v3"
+
+    bridged_svc = SeeleClient(
+        env,  # type: ignore[arg-type]
+        endpoint="tcp://127.0.0.1:39123",
+        account="proj",
+        tier="existing",
+        stock_compat="auto",
+        service_backed=True,
+    )
+    assert bridged_svc.effective_stock_compat == "scheme_c_v3"
+
+    monkeypatch.setenv("SEELE_STOCK_COMPAT", "scheme_c_v3")
+    assert offline_auto.effective_stock_compat == "scheme_c_v3"
+
+    explicit_off = SeeleClient(
+        env,  # type: ignore[arg-type]
+        endpoint="@service:seele-service-default",
+        account="proj",
+        tier="existing",
+        stock_compat="off",
+    )
+    assert explicit_off.effective_stock_compat == "off"
+
+    monkeypatch.setenv("SEELE_STOCK_COMPAT", "off")
+    assert svc_auto.effective_stock_compat == "off"
+
+    explicit_on = SeeleClient(
+        env,  # type: ignore[arg-type]
+        endpoint="tcp://127.0.0.1:29500",
+        account="proj",
+        tier="existing",
+        stock_compat="scheme_c_v3",
+    )
+    assert explicit_on.effective_stock_compat == "scheme_c_v3"
+
+    with pytest.raises(ValueError, match="unsupported stock_compat mode"):
+        normalize_stock_compat("invalid_mode")
+
+
+async def test_seele_build_scheme_c_v3_rejects_paperlean_false_positives_and_parses_adapted_pass() -> (
+    None
+):
+    import base64
+    import hashlib
+
+    seen_opts: list[dict[str, Any]] = []
+    call_idx = 0
+
+    adapted_text = (
+        "import Mathlib\n\n"
+        "set_option synthInstance.maxHeartbeats 80000 in\n"
+        "theorem stock_ok : True := trivial\n"
+    )
+    adapted_bytes = adapted_text.encode("utf-8")
+    adapted_sha = hashlib.sha256(adapted_bytes).hexdigest()
+    adapted_b64 = base64.b64encode(adapted_bytes).decode("ascii")
+
+    responses: list[dict[str, Any]] = [
+        # 1. PaperLean ok=True, Stock Lean fails with `failed to synthesize`
+        {
+            "status": "ok",
+            "modules": [
+                {
+                    "name": "Submission.F_a168d58ee7c854f2",
+                    "state": "built",
+                    "messages": [],
+                }
+            ],
+            "scheme_c_results": {
+                "Submission.F_a168d58ee7c854f2": {
+                    "status": "failed",
+                    "stock_verified": False,
+                    "source_modified": False,
+                    "diagnostics": [
+                        {
+                            "file": "Submission/F_a168d58ee7c854f2.lean",
+                            "pos": {"line": 38, "column": 8},
+                            "severity": "error",
+                            "text": "failed to synthesize\n  Module R M",
+                        }
+                    ],
+                }
+            },
+        },
+        # 2. PaperLean ok=True, Stock Lean times out at `whnf` maxHeartbeats
+        {
+            "status": "ok",
+            "modules": [
+                {
+                    "name": "Submission.F_a60d65126c1b85e7",
+                    "state": "built",
+                    "messages": [],
+                }
+            ],
+            "scheme_c_results": {
+                "Submission.F_a60d65126c1b85e7": {
+                    "status": "timeout",
+                    "stock_verified": False,
+                    "diagnostics": [
+                        "Submission/F_a60d65126c1b85e7.lean:112:4: error: "
+                        "(deterministic) timeout at `whnf`, maximum number of "
+                        "heartbeats (200000) has been reached"
+                    ],
+                }
+            },
+        },
+        # 3. `adapted_pass` with valid adapted_bytes_b64 + post_sha256
+        {
+            "status": "ok",
+            "modules": [{"name": "Danus.F_abc12345", "state": "built", "messages": []}],
+            "scheme_c_results": {
+                "Danus.F_abc12345": {
+                    "status": "adapted_pass",
+                    "stock_verified": True,
+                    "source_modified": True,
+                    "post_sha256": adapted_sha,
+                    "adapted_bytes_b64": adapted_b64,
+                }
+            },
+        },
+        # 4. `adapted_pass` with mismatched post_sha256 -> rejected
+        {
+            "status": "ok",
+            "modules": [{"name": "Danus.F_badsha00", "state": "built", "messages": []}],
+            "scheme_c_results": {
+                "Danus.F_badsha00": {
+                    "status": "adapted_pass",
+                    "stock_verified": True,
+                    "source_modified": True,
+                    "post_sha256": "0" * 64,
+                    "adapted_bytes_b64": adapted_b64,
+                }
+            },
+        },
+        # 5. Nanoda divergence failure -> rejected
+        {
+            "status": "ok",
+            "modules": [{"name": "Solution", "state": "built", "messages": []}],
+            "scheme_c_results": {
+                "Solution": {
+                    "status": "native_pass",
+                    "stock_verified": True,
+                    "nanoda_check": {"verdict": "fail"},
+                    "nanoda_only_divergences": ["Solution.main_thm"],
+                }
+            },
+        },
+    ]
+
+    def _handler(argv: list[str]) -> ExecResult:
+        nonlocal call_idx
+        assert "seele-stock-build" in argv
+        seen_opts.append(json.loads(argv[-2]))
+        payload = responses[call_idx]
+        call_idx += 1
+        return ExecResult(returncode=0, stdout=json.dumps(payload), stderr="")
+
+    env = _FakeShellEnv(handler=_handler)
+    client = SeeleClient(
+        env,  # type: ignore[arg-type]
+        endpoint="tcp://127.0.0.1:29500",
+        account="danus_wj",
+        tier="existing",
+        stock_compat="scheme_c_v3",
+        max_infra_retries=0,
+    )
+
+    r1 = await client.build(
+        ".danus/stage_1",
+        stock_compat_modules=("Submission.F_a168d58ee7c854f2",),
+    )
+    assert seen_opts[0]["stock_compat_mode"] == "scheme_c_v3"
+    assert seen_opts[0]["stock_compat_modules"] == ["Submission.F_a168d58ee7c854f2"]
+    assert r1.is_kernel_sound is False
+    assert r1.status == "failed"
+    assert (
+        "Submission/F_a168d58ee7c854f2.lean:38:8: failed to synthesize"
+        in r1.rejection_reason()
+    )
+
+    r2 = await client.build(
+        ".danus/stage_2",
+        stock_compat_modules=("Submission.F_a60d65126c1b85e7",),
+    )
+    assert r2.is_kernel_sound is False
+    assert "whnf" in r2.rejection_reason()
+    assert "maximum number of heartbeats (200000)" in r2.rejection_reason()
+
+    r3 = await client.build(
+        ".danus/stage_3",
+        stock_compat_modules=("Danus.F_abc12345",),
+    )
+    assert r3.is_kernel_sound is True
+    assert (
+        r3.adapted_source_for("Danus.F_abc12345", "Danus/F_abc12345.lean")
+        == adapted_text
+    )
+
+    r4 = await client.build(".danus/stage_4")
+    assert r4.is_kernel_sound is False
+    assert "SHA-256 mismatch" in r4.rejection_reason()
+
+    r5 = await client.build(".danus/stage_5", check_nanoda=True)
+    assert seen_opts[4]["check_nanoda"] is True
+    assert seen_opts[4]["nanoda_mode"] == "auto_repair"
+    assert r5.is_kernel_sound is False
+    assert "nanoda_only_divergences" in r5.rejection_reason()
+
+
+def test_stock_compat_embedded_python_rpc_script_end_to_end(tmp_path: Path) -> None:
+    import os
+    import subprocess
+
+    from _seele.runtime import _STOCK_COMPAT_PY_SCRIPT, _STOCK_UNSUPPORTED_RC
+
+    fake_pkg = tmp_path / "fake_site"
+    (fake_pkg / "seele" / "build").mkdir(parents=True)
+    (fake_pkg / "seele" / "rpc").mkdir(parents=True)
+    (fake_pkg / "seele" / "__init__.py").write_text("", encoding="utf-8")
+    (fake_pkg / "seele" / "build" / "__init__.py").write_text("", encoding="utf-8")
+    (fake_pkg / "seele" / "rpc" / "__init__.py").write_text("", encoding="utf-8")
+
+    (fake_pkg / "seele" / "rpc" / "client.py").write_text(
+        "class RpcError(Exception):\n"
+        "    def __init__(self, code, message):\n"
+        "        super().__init__(message)\n"
+        "        self.code = code\n",
+        encoding="utf-8",
+    )
+    calls_log = tmp_path / "rpc_calls.jsonl"
+    (fake_pkg / "seele" / "build" / "cli.py").write_text(
+        "import json, os\n"
+        "from contextlib import contextmanager\n"
+        "from seele.rpc.client import RpcError\n\n"
+        "def _blob(path):\n"
+        "    return ('tar', b'archive-bytes')\n\n"
+        "class _Client:\n"
+        "    def call(self, method, params, on_notify=None):\n"
+        f"        with open({str(calls_log)!r}, 'a', encoding='utf-8') as fh:\n"
+        "            fh.write(json.dumps(params) + '\\n')\n"
+        "        mode = os.environ.get('FAKE_RPC_MODE', 'ok')\n"
+        "        if mode == 'reject_nanoda' and 'check_nanoda' in params:\n"
+        "            raise RpcError(-32602, 'unknown field check_nanoda')\n"
+        "        if mode == 'unsupported':\n"
+        "            raise RpcError(-32602, 'unknown field stock_compat_mode')\n"
+        "        if on_notify is not None:\n"
+        "            on_notify('build.modules', {\n"
+        "                'modules': [{'name': 'Submission', 'state': 'built', 'messages': []}],\n"
+        "                'scheme_c_results': {'Submission': {'status': 'native_pass', 'stock_verified': True}},\n"
+        "            })\n"
+        "        return {'status': 'ok', 'chunked': True}\n\n"
+        "@contextmanager\n"
+        "def _connect():\n"
+        "    yield _Client()\n\n"
+        "def _route(c):\n"
+        "    return c\n\n"
+        "def _upload(c, data):\n"
+        "    return 'deadbeef' * 8\n\n"
+        "def reassemble(raw, parts):\n"
+        "    mods = []\n"
+        "    for p in parts:\n"
+        "        mods.extend(p.get('modules', []))\n"
+        "    return {'status': raw['status'], 'modules': mods}\n",
+        encoding="utf-8",
+    )
+
+    target_dir = tmp_path / "stage"
+    target_dir.mkdir()
+    base_env = {
+        **os.environ,
+        "PYTHONPATH": str(fake_pkg),
+        "SEELE_ACCOUNT": "danus_test",
+        "FAKE_RPC_MODE": "reject_nanoda",
+    }
+    opts = json.dumps(
+        {
+            "force": True,
+            "stock_compat_mode": "scheme_c_v3",
+            "stock_compat_modules": ["Submission", "Solution"],
+            "check_nanoda": True,
+            "nanoda_mode": "auto_repair",
+        }
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", _STOCK_COMPAT_PY_SCRIPT, opts, str(target_dir)],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0
+    out = json.loads(proc.stdout)
+    assert out["status"] == "ok"
+    assert out["scheme_c_results"]["Submission"]["status"] == "native_pass"
+    logged = [
+        json.loads(ln)
+        for ln in calls_log.read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    assert len(logged) == 2
+    assert logged[0]["check_nanoda"] is True
+    assert "check_nanoda" not in logged[1]
+    assert logged[1]["stock_compat_mode"] == "scheme_c_v3"
+    assert logged[1]["stock_compat_modules"] == ["Submission", "Solution"]
+
+    proc_unsup = subprocess.run(
+        [sys.executable, "-c", _STOCK_COMPAT_PY_SCRIPT, opts, str(target_dir)],
+        env={**base_env, "FAKE_RPC_MODE": "unsupported"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_unsup.returncode == _STOCK_UNSUPPORTED_RC

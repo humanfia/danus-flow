@@ -11,7 +11,9 @@ Interacts with Seele exclusively through its standard CLI protocol:
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
+import hashlib
 import http.client
 import json
 import os
@@ -22,7 +24,7 @@ import ssl
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 from urllib.parse import urlsplit
 
 from hmz.flows import (
@@ -54,6 +56,146 @@ class SeeleNodePool(EnvPool[SeeleNode]):
 
 SeeleTier = Literal["existing", "pool", "node", "local"]
 SeeleModuleState = Literal["built", "cached", "failed", "infra"]
+StockCompatMode = Literal["auto", "scheme_c_v3", "off"]
+
+_STOCK_UNSUPPORTED_RC = 204
+_DIAG_LINE_RE = re.compile(
+    r"^([^:\n]+\.lean):(\d+)(?::(\d+))?:\s*(?:(error|warning|info):\s*)?(.*)$",
+    re.DOTALL,
+)
+
+_STOCK_SH_BOOTSTRAP = (
+    "s=$(command -v seele 2>/dev/null || true); "
+    'py=""; '
+    'if [ -n "$s" ] && [ -x "${s%/*}/python" ]; then py="${s%/*}/python"; '
+    'elif command -v python3 >/dev/null 2>&1; then py="python3"; '
+    "else exit 204; fi; "
+    'exec "$py" -c "$1" "$2" "$3"'
+)
+
+_STOCK_COMPAT_PY_SCRIPT = """
+import json, os, secrets, sys
+
+try:
+    from seele.build import cli as _c
+    from seele.rpc.client import RpcError
+except Exception as exc:
+    sys.stderr.write(f"seele python rpc unavailable: {exc}\\n")
+    raise SystemExit(204)
+
+opts = json.loads(sys.argv[1])
+target = sys.argv[2]
+kind, data = _c._blob(target)
+parts = []
+
+
+def _heard(method, params):
+    if method == "build.modules" and isinstance(params, dict):
+        parts.append(params)
+
+
+with _c._connect() as client:
+    client = _c._route(client)
+    blob_id = _c._upload(client, data)
+    params = {
+        "kind": kind,
+        "submission": secrets.token_hex(16),
+        "account": os.environ.get("SEELE_ACCOUNT", ""),
+        "blob": blob_id,
+        "stock_compat_mode": str(opts.get("stock_compat_mode") or "scheme_c_v3"),
+    }
+    if opts.get("force"):
+        params["force"] = True
+    mods = [str(m) for m in (opts.get("stock_compat_modules") or []) if str(m).strip()]
+    if mods:
+        params["stock_compat_modules"] = mods
+    if opts.get("check_nanoda"):
+        params["check_nanoda"] = True
+        params["nanoda_mode"] = str(opts.get("nanoda_mode") or "auto_repair")
+
+    while True:
+        try:
+            raw = client.call("build.submit", params, on_notify=_heard)
+            break
+        except RpcError as exc:
+            msg = str(exc).lower()
+            if exc.code == -32602 and "check_nanoda" in params and "nanoda" in msg:
+                params.pop("check_nanoda", None)
+                params.pop("nanoda_mode", None)
+                params["submission"] = secrets.token_hex(16)
+                parts.clear()
+                continue
+            if (
+                exc.code == -32602
+                and "stock_compat_modules" in params
+                and "stock_compat_modules" in msg
+            ):
+                params.pop("stock_compat_modules", None)
+                params["submission"] = secrets.token_hex(16)
+                parts.clear()
+                continue
+            if exc.code in (-32601, -32602) and "stock_compat" in msg:
+                sys.stderr.write(f"scheme_c_v3 unsupported by endpoint: {exc}\\n")
+                raise SystemExit(204)
+            raise
+
+out = _c.reassemble(raw, parts) if isinstance(raw, dict) else raw
+if isinstance(out, dict) and "scheme_c_results" not in out:
+    merged_sc = {}
+    for part in parts:
+        sc = part.get("scheme_c_results")
+        if isinstance(sc, dict):
+            merged_sc.update(sc)
+    if isinstance(raw, dict) and isinstance(raw.get("scheme_c_results"), dict):
+        merged_sc.update(raw["scheme_c_results"])
+    if merged_sc:
+        out["scheme_c_results"] = merged_sc
+sys.stdout.write(json.dumps(out) + "\\n")
+raise SystemExit(0 if isinstance(out, dict) and out.get("status") == "ok" else 1)
+"""
+
+
+def normalize_stock_compat(mode: str | None) -> StockCompatMode:
+    """Validate and normalize ``stock_compat`` configuration values."""
+    if mode is None or not str(mode).strip():
+        return "auto"
+    clean = str(mode).strip().lower()
+    if clean in ("auto", "scheme_c_v3", "off"):
+        return cast("StockCompatMode", clean)
+    raise ValueError(
+        f"unsupported stock_compat mode {mode!r}; expected 'auto', 'scheme_c_v3', or 'off'"
+    )
+
+
+def resolve_stock_compat_setting(
+    stock_compat: str | None = "auto",
+    *,
+    env_value: str | None = None,
+) -> StockCompatMode:
+    """Combine explicit ``stock_compat`` parameter with ``SEELE_STOCK_COMPAT`` env override."""
+    normalized = normalize_stock_compat(stock_compat)
+    if normalized != "auto":
+        return normalized
+    raw_env = (
+        os.environ.get("SEELE_STOCK_COMPAT", "") if env_value is None else env_value
+    )
+    if raw_env and raw_env.strip():
+        return normalize_stock_compat(raw_env)
+    return "auto"
+
+
+def _is_live_rpc_exec_env(exec_env: Any, *, service_backed: bool = False) -> bool:
+    """Return True for live Seele RPC / ``@service:`` sessions, False for unit-test mocks."""
+    if service_backed:
+        return True
+    driver = getattr(exec_env, "_driver", None)
+    if driver is None:
+        return False
+    cls = type(driver)
+    if cls.__name__ == "FakeEnvDriver" or cls.__module__.endswith(".fakes"):
+        return False
+    return cls.__module__.startswith("hmz.")
+
 
 STANDARD_LEAN_AXIOMS: frozenset[str] = frozenset(
     {"propext", "Classical.choice", "Quot.sound"}
@@ -78,7 +220,7 @@ _ENDPOINT_RE = re.compile(r"((?:tcp|unix)://[^\s\"']+)")
 
 @dataclass(frozen=True)
 class SeeleMessage:
-    """One diagnostic message reported by ``seele build --json``."""
+    """One diagnostic message reported by ``seele build --json`` or ``scheme_c_v3``."""
 
     severity: str
     text: str
@@ -86,15 +228,355 @@ class SeeleMessage:
     line: int | None = None
     column: int | None = None
 
+    def format_diagnostic(self) -> str:
+        """Render ``file:line[:col]: text`` when source coordinates are present."""
+        if self.file and self.line is not None and self.column is not None:
+            return f"{self.file}:{self.line}:{self.column}: {self.text}"
+        if self.file and self.line is not None:
+            return f"{self.file}:{self.line}: {self.text}"
+        if self.file:
+            return f"{self.file}: {self.text}"
+        return self.text
+
+    def strip_file_prefix(self, prefix: str) -> SeeleMessage:
+        """Return a copy with ``prefix`` stripped from ``file`` (and ``text``)."""
+        clean_prefix = prefix.strip().rstrip("/")
+        if not clean_prefix:
+            return self
+        new_file = self.file
+        for cand in (f"{clean_prefix}/", f"./{clean_prefix}/"):
+            if new_file.startswith(cand):
+                new_file = new_file[len(cand) :]
+                break
+        new_text = self.text.replace(f"{clean_prefix}/", "")
+        if new_file == self.file and new_text == self.text:
+            return self
+        return SeeleMessage(
+            severity=self.severity,
+            text=new_text,
+            file=new_file,
+            line=self.line,
+            column=self.column,
+        )
+
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> SeeleMessage:
-        pos = data.get("pos") or {}
+    def from_dict(
+        cls,
+        data: dict[str, Any],
+        *,
+        default_file: str = "",
+        default_severity: str = "info",
+    ) -> SeeleMessage:
+        pos = data.get("pos") if isinstance(data.get("pos"), dict) else {}
+        raw_line = pos.get("line") if pos.get("line") is not None else data.get("line")
+        raw_col = (
+            pos.get("column") if pos.get("column") is not None else data.get("column")
+        )
+        raw_text = data.get("text")
+        if raw_text is None:
+            raw_text = data.get("message")
+        if raw_text is None:
+            raw_text = data.get("data")
         return cls(
-            severity=str(data.get("severity", "info")),
-            text=str(data.get("text", "")),
-            file=str(data.get("file", "")),
-            line=pos.get("line") if isinstance(pos, dict) else None,
-            column=pos.get("column") if isinstance(pos, dict) else None,
+            severity=str(data.get("severity") or default_severity),
+            text=str(raw_text or ""),
+            file=str(data.get("file") or default_file or ""),
+            line=int(raw_line) if isinstance(raw_line, int) else None,
+            column=int(raw_col) if isinstance(raw_col, int) else None,
+        )
+
+    @classmethod
+    def from_any(
+        cls,
+        raw: Any,
+        *,
+        default_file: str = "",
+        default_severity: str = "error",
+    ) -> SeeleMessage | None:
+        if isinstance(raw, cls):
+            return raw
+        if isinstance(raw, dict):
+            msg = cls.from_dict(
+                raw, default_file=default_file, default_severity=default_severity
+            )
+            return msg if msg.text else None
+        if isinstance(raw, str):
+            stripped = raw.strip()
+            if not stripped:
+                return None
+            match = _DIAG_LINE_RE.match(stripped)
+            if match:
+                return cls(
+                    severity=str(match.group(4) or default_severity),
+                    text=match.group(5).strip(),
+                    file=match.group(1),
+                    line=int(match.group(2)),
+                    column=int(match.group(3)) if match.group(3) else None,
+                )
+            return cls(severity=default_severity, text=stripped, file=default_file)
+        return None
+
+
+def _decode_adapted_source(
+    module: str,
+    row: dict[str, Any],
+) -> tuple[str | None, str | None]:
+    """Decode and SHA-256-check adapted Stock Lean source from a ``scheme_c`` entry."""
+    post_sha = str(row.get("post_sha256") or "").strip().lower()
+    raw_bytes: bytes | None = None
+    b64_val = row.get("adapted_bytes_b64")
+    if isinstance(b64_val, str) and b64_val.strip():
+        try:
+            raw_bytes = base64.b64decode(b64_val, validate=True)
+        except Exception as exc:
+            return None, f"scheme_c_v3 invalid adapted_bytes_b64 for {module}: {exc}"
+    elif isinstance(row.get("adapted_bytes"), bytes):
+        raw_bytes = row["adapted_bytes"]
+    else:
+        for key in ("adapted_source", "adapted_content", "adapted_bytes"):
+            val = row.get(key)
+            if isinstance(val, str):
+                raw_bytes = val.encode("utf-8")
+                break
+
+    if raw_bytes is None:
+        return None, None
+    if post_sha:
+        actual_sha = hashlib.sha256(raw_bytes).hexdigest().lower()
+        if actual_sha != post_sha:
+            return (
+                None,
+                f"scheme_c_v3 adapted SHA-256 mismatch for {module}: "
+                f"expected {post_sha}, got {actual_sha}",
+            )
+    try:
+        return raw_bytes.decode("utf-8"), None
+    except UnicodeDecodeError as exc:
+        return (
+            None,
+            f"scheme_c_v3 adapted source for {module} is not valid UTF-8: {exc}",
+        )
+
+
+@dataclass(frozen=True)
+class SeeleSchemeCResult:
+    """Stock Lean ``scheme_c_v3`` (+ optional Nanoda) result for one module."""
+
+    module: str
+    status: str
+    stock_verified: bool | None = None
+    source_modified: bool = False
+    adapted_source: str | None = None
+    post_sha256: str = ""
+    verifier_fault: str = ""
+    diagnostics: tuple[SeeleMessage, ...] = ()
+    nanoda_verdict: str = ""
+    nanoda_only_divergences: tuple[str, ...] = ()
+    adapted_decode_error: str | None = None
+
+    @property
+    def default_lean_path(self) -> str:
+        return f"{self.module.replace('.', '/')}.lean" if self.module else ""
+
+    @property
+    def is_infra(self) -> bool:
+        return (
+            bool(self.verifier_fault)
+            or self.status in ("infra", "cancelled")
+            or self.nanoda_verdict in ("infra", "error")
+        )
+
+    @property
+    def nanoda_failed(self) -> bool:
+        return bool(self.nanoda_only_divergences) or self.nanoda_verdict in (
+            "fail",
+            "failed",
+            "rejected",
+        )
+
+    @property
+    def is_sound(self) -> bool:
+        return (
+            not self.is_infra
+            and self.status in ("native_pass", "adapted_pass")
+            and self.stock_verified is not False
+            and not self.nanoda_failed
+            and self.adapted_decode_error is None
+            and (self.status != "adapted_pass" or self.adapted_source is not None)
+        )
+
+    def error_messages(self) -> tuple[SeeleMessage, ...]:
+        """Return concrete Stock Lean / Nanoda error diagnostics for a failing module."""
+        if self.is_sound:
+            return ()
+        errs = [
+            m
+            if m.severity.lower() == "error"
+            else SeeleMessage(
+                severity="error",
+                text=m.text,
+                file=m.file or self.default_lean_path,
+                line=m.line,
+                column=m.column,
+            )
+            for m in self.diagnostics
+            if m.text
+        ]
+        if self.adapted_decode_error:
+            errs.append(
+                SeeleMessage(
+                    severity="error",
+                    text=self.adapted_decode_error,
+                    file=self.default_lean_path,
+                )
+            )
+        if self.status == "adapted_pass" and self.adapted_source is None and not errs:
+            errs.append(
+                SeeleMessage(
+                    severity="error",
+                    text=(
+                        f"scheme_c_v3 reported adapted_pass for {self.module} "
+                        "without adapted source text"
+                    ),
+                    file=self.default_lean_path,
+                )
+            )
+        if self.nanoda_only_divergences:
+            errs.append(
+                SeeleMessage(
+                    severity="error",
+                    text=(
+                        f"nanoda_only_divergences in {self.module}: "
+                        f"{list(self.nanoda_only_divergences)}"
+                    ),
+                    file=self.default_lean_path,
+                )
+            )
+        if self.nanoda_failed and not self.nanoda_only_divergences and not errs:
+            errs.append(
+                SeeleMessage(
+                    severity="error",
+                    text=f"nanoda verification failed for {self.module} ({self.nanoda_verdict})",
+                    file=self.default_lean_path,
+                )
+            )
+        if self.verifier_fault:
+            errs.append(
+                SeeleMessage(
+                    severity="error",
+                    text=f"scheme_c_v3 verifier_fault on {self.module}: {self.verifier_fault}",
+                    file=self.default_lean_path,
+                )
+            )
+        if not errs:
+            errs.append(
+                SeeleMessage(
+                    severity="error",
+                    text=(
+                        f"stock_lean (scheme_c_v3) rejected {self.module} "
+                        f"(status={self.status or 'failed'}, stock_verified={self.stock_verified})"
+                    ),
+                    file=self.default_lean_path,
+                )
+            )
+        return tuple(errs)
+
+    def strip_file_prefix(self, prefix: str) -> SeeleSchemeCResult:
+        new_diags = tuple(d.strip_file_prefix(prefix) for d in self.diagnostics)
+        if new_diags == self.diagnostics:
+            return self
+        return SeeleSchemeCResult(
+            module=self.module,
+            status=self.status,
+            stock_verified=self.stock_verified,
+            source_modified=self.source_modified,
+            adapted_source=self.adapted_source,
+            post_sha256=self.post_sha256,
+            verifier_fault=self.verifier_fault,
+            diagnostics=new_diags,
+            nanoda_verdict=self.nanoda_verdict,
+            nanoda_only_divergences=self.nanoda_only_divergences,
+            adapted_decode_error=self.adapted_decode_error,
+        )
+
+    @classmethod
+    def from_dict(cls, module: str, data: dict[str, Any]) -> SeeleSchemeCResult:
+        mod_name = str(data.get("module") or module or "").strip()
+        default_file = f"{mod_name.replace('.', '/')}.lean" if mod_name else ""
+        status = str(data.get("status") or "failed").strip().lower()
+        raw_sv = data.get("stock_verified")
+        stock_verified = raw_sv if isinstance(raw_sv, bool) else None
+        source_modified = bool(data.get("source_modified", False))
+        verifier_fault = str(data.get("verifier_fault") or "").strip()
+        post_sha256 = str(data.get("post_sha256") or "").strip().lower()
+        adapted_source, adapted_err = _decode_adapted_source(mod_name, data)
+
+        diags: list[SeeleMessage] = []
+        raw_diags = data.get("diagnostics")
+        if isinstance(raw_diags, list):
+            for item in raw_diags:
+                parsed = SeeleMessage.from_any(
+                    item, default_file=default_file, default_severity="error"
+                )
+                if parsed is not None:
+                    diags.append(parsed)
+        elif isinstance(raw_diags, (dict, str)):
+            parsed = SeeleMessage.from_any(
+                raw_diags, default_file=default_file, default_severity="error"
+            )
+            if parsed is not None:
+                diags.append(parsed)
+
+        for fallback_key in ("error", "reason", "message"):
+            fb_val = data.get(fallback_key)
+            if isinstance(fb_val, str) and fb_val.strip() and not diags:
+                parsed = SeeleMessage.from_any(
+                    fb_val, default_file=default_file, default_severity="error"
+                )
+                if parsed is not None:
+                    diags.append(parsed)
+
+        nanoda_verdict = ""
+        nanoda_chk = data.get("nanoda_check")
+        if isinstance(nanoda_chk, dict):
+            nanoda_verdict = (
+                str(nanoda_chk.get("verdict") or nanoda_chk.get("status") or "")
+                .strip()
+                .lower()
+            )
+            for n_item in nanoda_chk.get("diagnostics") or []:
+                parsed = SeeleMessage.from_any(
+                    n_item, default_file=default_file, default_severity="error"
+                )
+                if parsed is not None:
+                    diags.append(parsed)
+            n_err = nanoda_chk.get("error") or nanoda_chk.get("reason")
+            if isinstance(n_err, str) and n_err.strip():
+                parsed = SeeleMessage.from_any(
+                    n_err, default_file=default_file, default_severity="error"
+                )
+                if parsed is not None:
+                    diags.append(parsed)
+
+        raw_divs = data.get("nanoda_only_divergences")
+        divs = (
+            tuple(str(x) for x in raw_divs if str(x).strip())
+            if isinstance(raw_divs, list)
+            else ()
+        )
+
+        return cls(
+            module=mod_name,
+            status=status,
+            stock_verified=stock_verified,
+            source_modified=source_modified,
+            adapted_source=adapted_source,
+            post_sha256=post_sha256,
+            verifier_fault=verifier_fault,
+            diagnostics=tuple(diags),
+            nanoda_verdict=nanoda_verdict,
+            nanoda_only_divergences=divs,
+            adapted_decode_error=adapted_err,
         )
 
 
@@ -106,6 +588,12 @@ class SeeleModuleResult:
     state: SeeleModuleState
     messages: tuple[SeeleMessage, ...] = ()
 
+    def strip_file_prefix(self, prefix: str) -> SeeleModuleResult:
+        new_msgs = tuple(m.strip_file_prefix(prefix) for m in self.messages)
+        if new_msgs == self.messages:
+            return self
+        return SeeleModuleResult(name=self.name, state=self.state, messages=new_msgs)
+
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SeeleModuleResult:
         raw_state = str(data.get("state", "failed"))
@@ -114,32 +602,128 @@ class SeeleModuleResult:
             if raw_state in ("built", "cached", "failed", "infra")
             else "failed"
         )
+        mod_name = str(data.get("name", ""))
+        default_file = f"{mod_name.replace('.', '/')}.lean" if mod_name else ""
         raw_msgs = data.get("messages") or []
-        msgs = tuple(SeeleMessage.from_dict(m) for m in raw_msgs if isinstance(m, dict))
-        return cls(name=str(data.get("name", "")), state=state, messages=msgs)
+        msgs = tuple(
+            SeeleMessage.from_dict(m, default_file=default_file)
+            for m in raw_msgs
+            if isinstance(m, dict)
+        )
+        return cls(name=mod_name, state=state, messages=msgs)
 
 
 @dataclass(frozen=True)
 class SeeleBuildResult:
-    """Structured result from ``seele build [--force] --json <path>``."""
+    """Structured result from ``seele build`` or ``build.submit(scheme_c_v3)``."""
 
     status: Literal["ok", "failed"]
     modules: tuple[SeeleModuleResult, ...] = ()
     files: tuple[dict[str, str], ...] = ()
     error: str | None = None
     attempts: int = 1
+    scheme_c_results: dict[str, SeeleSchemeCResult] = field(default_factory=dict)
 
     @property
     def has_infra_failure(self) -> bool:
-        """True if any module failed due to transient infrastructure error."""
-        return any(m.state == "infra" for m in self.modules)
+        """True if any module or ``scheme_c`` verifier failed due to transient infra error."""
+        return any(m.state == "infra" for m in self.modules) or any(
+            sc.is_infra for sc in self.scheme_c_results.values()
+        )
+
+    @property
+    def has_scheme_c_failure(self) -> bool:
+        """True if any ``scheme_c_v3`` entry failed Stock Lean or Nanoda verification."""
+        return any(not sc.is_sound for sc in self.scheme_c_results.values())
 
     @property
     def diagnostic_texts(self) -> list[str]:
         texts = [m.text for mod in self.modules for m in mod.messages if m.text]
+        for sc in self.scheme_c_results.values():
+            for d in sc.diagnostics:
+                if d.text and d.text not in texts:
+                    texts.append(d.text)
         if self.error:
             texts.append(self.error)
         return texts
+
+    def error_diagnostics(self) -> list[str]:
+        """Formatted error diagnostics across PaperLean and Stock Lean ``scheme_c_v3``."""
+        seen: list[str] = []
+        for mod in self.modules:
+            for m in mod.messages:
+                if m.severity.lower() == "error" and m.text:
+                    rendered = m.format_diagnostic()
+                    if rendered not in seen:
+                        seen.append(rendered)
+        for sc in self.scheme_c_results.values():
+            if not sc.is_sound:
+                for m in sc.error_messages():
+                    rendered = m.format_diagnostic()
+                    if rendered not in seen:
+                        seen.append(rendered)
+        if not seen and self.error:
+            seen.append(self.error)
+        return seen
+
+    @property
+    def adapted_sources(self) -> dict[str, str]:
+        """Map module names to Stock-compatible source text for ``adapted_pass`` modules."""
+        return {
+            mod: sc.adapted_source
+            for mod, sc in self.scheme_c_results.items()
+            if sc.is_sound
+            and sc.status == "adapted_pass"
+            and sc.adapted_source is not None
+        }
+
+    def adapted_source_for(self, *candidates: str) -> str | None:
+        """Return ``adapted_pass`` source text matching any module name or ``.lean`` path."""
+        adapted = self.adapted_sources
+        if not adapted:
+            return None
+        keys_to_try: list[str] = []
+        for cand in candidates:
+            clean = str(cand or "").strip().lstrip("./")
+            if not clean:
+                continue
+            keys_to_try.append(clean)
+            if clean.endswith(".lean"):
+                keys_to_try.append(clean[:-5].replace("/", "."))
+            else:
+                keys_to_try.append(f"{clean.replace('.', '/')}.lean")
+        for key in keys_to_try:
+            if key in adapted:
+                return adapted[key]
+        for mod, src in adapted.items():
+            rel_lean = f"{mod.replace('.', '/')}.lean"
+            if rel_lean in keys_to_try:
+                return src
+        return None
+
+    def strip_stage_prefix(self, stage_prefix: str) -> SeeleBuildResult:
+        """Strip temporary staging directory prefix from all reported diagnostic paths."""
+        clean_prefix = stage_prefix.strip().rstrip("/")
+        if not clean_prefix:
+            return self
+        new_modules = tuple(m.strip_file_prefix(clean_prefix) for m in self.modules)
+        new_sc = {
+            k: v.strip_file_prefix(clean_prefix)
+            for k, v in self.scheme_c_results.items()
+        }
+        new_err = (
+            self.error.replace(f"{clean_prefix}/", "")
+            if self.error is not None
+            else None
+        )
+        return SeeleBuildResult(
+            status=self.status,
+            modules=new_modules,
+            files=self.files,
+            error=new_err,
+            attempts=self.attempts,
+            scheme_c_results=new_sc,
+        )
 
     @property
     def nonstandard_axioms(self) -> list[str]:
@@ -163,10 +747,11 @@ class SeeleBuildResult:
 
     @property
     def is_kernel_sound(self) -> bool:
-        """True iff build succeeded with zero ``sorry``, no infra fault, and standard axioms only."""
+        """True iff PaperLean and ``scheme_c_v3`` succeeded cleanly with standard axioms only."""
         return (
             self.status == "ok"
             and not self.has_infra_failure
+            and not self.has_scheme_c_failure
             and not self.uses_sorry
             and not self.nonstandard_axioms
         )
@@ -181,13 +766,17 @@ class SeeleBuildResult:
         if bad_axioms:
             return f"kernel_reject: non-standard axioms {bad_axioms}"
         if self.has_infra_failure:
+            infra_msgs = [
+                m.format_diagnostic()
+                for mod in self.modules
+                if mod.state == "infra"
+                for m in mod.messages
+                if m.text
+            ]
+            if infra_msgs:
+                return f"infra_failure: {'; '.join(infra_msgs[:3])}"
             return "infra_failure: seele build reported infra state"
-        errors = [
-            f"{m.file}:{m.line}: {m.text}" if m.file and m.line else m.text
-            for mod in self.modules
-            for m in mod.messages
-            if m.severity.lower() == "error"
-        ]
+        errors = self.error_diagnostics()
         if errors:
             return "; ".join(errors[:5])
         if self.error:
@@ -216,25 +805,83 @@ class SeeleBuildResult:
         status: Literal["ok", "failed"] = (
             "ok" if raw_status == "ok" and exit_code == 0 else "failed"
         )
-        modules = tuple(
-            SeeleModuleResult.from_dict(m)
-            for m in (payload.get("modules") or [])
-            if isinstance(m, dict)
-        )
+        raw_modules = [m for m in (payload.get("modules") or []) if isinstance(m, dict)]
+        modules_list = [SeeleModuleResult.from_dict(m) for m in raw_modules]
+
+        raw_sc_map: dict[str, dict[str, Any]] = {}
+        for m in raw_modules:
+            m_name = str(m.get("name") or "").strip()
+            m_sc = m.get("scheme_c_result")
+            if m_name and isinstance(m_sc, dict):
+                raw_sc_map[m_name] = m_sc
+        top_sc = payload.get("scheme_c_results")
+        if isinstance(top_sc, dict):
+            for mod_name, row in top_sc.items():
+                if isinstance(row, dict):
+                    raw_sc_map[str(mod_name)] = row
+
+        scheme_c_results = {
+            mod_name: SeeleSchemeCResult.from_dict(mod_name, row)
+            for mod_name, row in raw_sc_map.items()
+        }
+
+        mod_index = {m.name: idx for idx, m in enumerate(modules_list) if m.name}
+        for mod_name, sc in scheme_c_results.items():
+            if sc.is_sound:
+                continue
+            target_state: SeeleModuleState = "infra" if sc.is_infra else "failed"
+            if not sc.is_infra:
+                status = "failed"
+            sc_errs = sc.error_messages()
+            if mod_name in mod_index:
+                idx = mod_index[mod_name]
+                existing = modules_list[idx]
+                merged_state: SeeleModuleState = (
+                    "infra"
+                    if existing.state == "infra" or target_state == "infra"
+                    else "failed"
+                )
+                existing_keys = {(m.file, m.line, m.text) for m in existing.messages}
+                merged_msgs = list(existing.messages)
+                for err_msg in sc_errs:
+                    key = (err_msg.file, err_msg.line, err_msg.text)
+                    if key not in existing_keys:
+                        merged_msgs.append(err_msg)
+                        existing_keys.add(key)
+                modules_list[idx] = SeeleModuleResult(
+                    name=existing.name,
+                    state=merged_state,
+                    messages=tuple(merged_msgs),
+                )
+            else:
+                mod_index[mod_name] = len(modules_list)
+                modules_list.append(
+                    SeeleModuleResult(
+                        name=mod_name, state=target_state, messages=sc_errs
+                    )
+                )
+
         files = tuple(
             {str(k): str(v) for k, v in f.items()}
             for f in (payload.get("files") or [])
             if isinstance(f, dict)
         )
         error = payload.get("error")
-        if error is None and status == "failed" and stderr.strip() and not modules:
+        if (
+            error is None
+            and status == "failed"
+            and stderr.strip()
+            and not modules_list
+            and not scheme_c_results
+        ):
             error = stderr.strip()
         return cls(
             status=status,
-            modules=modules,
+            modules=tuple(modules_list),
             files=files,
             error=str(error) if error is not None else None,
             attempts=attempts,
+            scheme_c_results=scheme_c_results,
         )
 
 
@@ -402,7 +1049,7 @@ def _hit_matches_exclusion(
 
 
 class SeeleClient:
-    """Typed async client wrapping ``seele build`` and ``seele search``."""
+    """Typed async client wrapping ``seele build`` (with ``scheme_c_v3``) and ``seele search``."""
 
     def __init__(
         self,
@@ -415,6 +1062,8 @@ class SeeleClient:
         retry_delay_seconds: float = 0.05,
         exclude_sources: Sequence[str] = (),
         exclude_same_problem: str = "",
+        stock_compat: StockCompatMode = "auto",
+        service_backed: bool = False,
     ) -> None:
         self.exec_env = exec_env
         self.endpoint = endpoint
@@ -426,6 +1075,33 @@ class SeeleClient:
             str(s).strip() for s in exclude_sources if str(s).strip()
         )
         self.exclude_same_problem = exclude_same_problem.strip()
+        self.stock_compat: StockCompatMode = normalize_stock_compat(stock_compat)
+        raw_ep = endpoint.strip()
+        self._service_backed = bool(
+            service_backed
+            or parse_service_spec(raw_ep) is not None
+            or raw_ep.startswith(("ws://", "wss://", "http://", "https://"))
+        )
+        self._live_rpc_session = _is_live_rpc_exec_env(
+            exec_env, service_backed=self._service_backed
+        )
+        self._stock_rpc_unsupported = False
+
+    @property
+    def effective_stock_compat(self) -> Literal["scheme_c_v3", "off"]:
+        """Resolve effective Stock Lean compatibility mode (``scheme_c_v3`` or ``off``)."""
+        resolved = resolve_stock_compat_setting(self.stock_compat)
+        if resolved == "scheme_c_v3":
+            return "scheme_c_v3"
+        if resolved == "off":
+            return "off"
+        if self._stock_rpc_unsupported:
+            return "off"
+        return "scheme_c_v3" if self._live_rpc_session else "off"
+
+    @property
+    def _stock_compat_forced(self) -> bool:
+        return resolve_stock_compat_setting(self.stock_compat) == "scheme_c_v3"
 
     @property
     def effective_excluded_sources(self) -> tuple[str, ...]:
@@ -459,18 +1135,79 @@ class SeeleClient:
             f"SEELE_ACCOUNT={self.account}",
         ]
 
-    async def build(self, path: str, *, force: bool = False) -> SeeleBuildResult:
-        """Run ``seele build [--force] --json <path>`` with automatic ``infra`` retry."""
+    async def build(
+        self,
+        path: str,
+        *,
+        force: bool = False,
+        stock_compat_mode: str | None = None,
+        stock_compat_modules: Sequence[str] = (),
+        check_nanoda: bool = False,
+    ) -> SeeleBuildResult:
+        """Run ``seele build`` or ``build.submit(scheme_c_v3)`` with automatic ``infra`` retry."""
+        if stock_compat_mode is not None:
+            norm_mode = normalize_stock_compat(stock_compat_mode)
+            if norm_mode == "off":
+                use_stock_rpc = False
+                stock_forced = False
+            elif norm_mode == "scheme_c_v3":
+                use_stock_rpc = True
+                stock_forced = True
+            else:
+                use_stock_rpc = self.effective_stock_compat == "scheme_c_v3"
+                stock_forced = self._stock_compat_forced
+        else:
+            use_stock_rpc = self.effective_stock_compat == "scheme_c_v3"
+            stock_forced = self._stock_compat_forced
+
+        clean_mods = [str(m).strip() for m in stock_compat_modules if str(m).strip()]
         attempts = 0
         last_result = SeeleBuildResult(status="failed", error="not executed")
         while attempts <= self.max_infra_retries:
             attempts += 1
             use_force = force or attempts > 1
-            argv = [*self._env_prefix(), "seele", "build"]
-            if use_force:
-                argv.append("--force")
-            argv.extend(["--json", path])
-            res = await self.exec_env.exec(argv)
+            if use_stock_rpc:
+                rpc_opts: dict[str, Any] = {
+                    "force": use_force,
+                    "stock_compat_mode": "scheme_c_v3",
+                }
+                if clean_mods:
+                    rpc_opts["stock_compat_modules"] = clean_mods
+                if check_nanoda:
+                    rpc_opts["check_nanoda"] = True
+                    rpc_opts["nanoda_mode"] = "auto_repair"
+                argv = [
+                    *self._env_prefix(),
+                    "sh",
+                    "-c",
+                    _STOCK_SH_BOOTSTRAP,
+                    "seele-stock-build",
+                    _STOCK_COMPAT_PY_SCRIPT,
+                    json.dumps(rpc_opts, sort_keys=True),
+                    path,
+                ]
+                res = await self.exec_env.exec(argv)
+                if res.returncode == _STOCK_UNSUPPORTED_RC:
+                    if not stock_forced:
+                        self._stock_rpc_unsupported = True
+                        use_stock_rpc = False
+                        attempts -= 1
+                        continue
+                    return SeeleBuildResult(
+                        status="failed",
+                        error=(
+                            "scheme_c_v3 Stock Lean verification unavailable on Seele runtime: "
+                            f"{res.stderr.strip() or 'exit 204'}"
+                        ),
+                        attempts=attempts,
+                    )
+            else:
+                argv = [*self._env_prefix(), "seele", "build"]
+                if use_force:
+                    argv.append("--force")
+                argv.extend(["--json", path])
+                res = await self.exec_env.exec(argv)
+
             last_result = SeeleBuildResult.from_json(
                 res.stdout,
                 exit_code=res.returncode,
@@ -816,8 +1553,10 @@ class _StandaloneServiceBridge:
             self._server = None
 
 
-async def _resolve_tier1_endpoint(spec: str, stack: AsyncExitStack) -> str:
-    """Resolve Tier-1 endpoint specs (``tcp://``, ``unix://``, ``@<file>``, ``@service:<name>``)."""
+async def _resolve_tier1_endpoint_with_meta(
+    spec: str, stack: AsyncExitStack
+) -> tuple[str, bool]:
+    """Resolve Tier-1 endpoint specs and return ``(endpoint, service_backed)``."""
     raw = spec.strip()
     if raw.startswith("@") and parse_service_spec(raw) is None:
         ep_file = Path(raw[1:]).expanduser()
@@ -844,7 +1583,7 @@ async def _resolve_tier1_endpoint(spec: str, stack: AsyncExitStack) -> str:
                 session = await stack.enter_async_context(
                     SeeleServiceSession(service_name)
                 )
-                return str(session.endpoint)
+                return str(session.endpoint), True
             except Exception as primary_exc:
                 fallback = _StandaloneServiceBridge(service_name)
                 svc_file = (
@@ -854,14 +1593,21 @@ async def _resolve_tier1_endpoint(spec: str, stack: AsyncExitStack) -> str:
                     raise primary_exc
                 try:
                     bridge = await stack.enter_async_context(fallback)
-                    return bridge.endpoint
+                    return bridge.endpoint, True
                 except Exception:
                     raise primary_exc from None
 
         bridge = await stack.enter_async_context(_StandaloneServiceBridge(service_name))
-        return bridge.endpoint
+        return bridge.endpoint, True
 
-    return _normalize_cli_endpoint(raw)
+    is_url_rpc = raw.startswith(("ws://", "wss://", "http://", "https://"))
+    return _normalize_cli_endpoint(raw), is_url_rpc
+
+
+async def _resolve_tier1_endpoint(spec: str, stack: AsyncExitStack) -> str:
+    """Resolve Tier-1 endpoint specs (``tcp://``, ``unix://``, ``@<file>``, ``@service:<name>``)."""
+    resolved, _ = await _resolve_tier1_endpoint_with_meta(spec, stack)
+    return resolved
 
 
 async def _start_manager(
@@ -936,6 +1682,7 @@ async def open_seele(
     retry_delay_seconds: float = 0.05,
     exclude_sources: Sequence[str] = (),
     exclude_same_problem: str = "",
+    stock_compat: StockCompatMode = "auto",
 ) -> AsyncIterator[SeeleClient]:
     """Bootstrap and tear down a Seele runtime across the 4 zero-config tiers.
 
@@ -946,12 +1693,13 @@ async def open_seele(
     - Tier 4 (``local``): Start ephemeral manager (``unix://`` socket) + worker inside
       ``workspace.derive_scratch("seele")``.
     """
+    normalized_compat = normalize_stock_compat(stock_compat)
     configured_endpoint = (endpoint or os.environ.get("SEELE_ENDPOINT") or "").strip()
 
     # Tier 1: Existing cluster (URL, @<file>, or @service:<name>)
     if configured_endpoint:
         async with AsyncExitStack() as stack:
-            resolved_endpoint = await _resolve_tier1_endpoint(
+            resolved_endpoint, service_backed = await _resolve_tier1_endpoint_with_meta(
                 configured_endpoint, stack
             )
             yield SeeleClient(
@@ -963,6 +1711,8 @@ async def open_seele(
                 retry_delay_seconds=retry_delay_seconds,
                 exclude_sources=exclude_sources,
                 exclude_same_problem=exclude_same_problem,
+                stock_compat=normalized_compat,
+                service_backed=service_backed,
             )
         return
 
@@ -986,6 +1736,7 @@ async def open_seele(
                     retry_delay_seconds=retry_delay_seconds,
                     exclude_sources=exclude_sources,
                     exclude_same_problem=exclude_same_problem,
+                    stock_compat=normalized_compat,
                 )
             finally:
                 for node in worker_nodes:
@@ -1008,6 +1759,7 @@ async def open_seele(
                 retry_delay_seconds=retry_delay_seconds,
                 exclude_sources=exclude_sources,
                 exclude_same_problem=exclude_same_problem,
+                stock_compat=normalized_compat,
             )
         finally:
             await _stop_daemons(seele)
@@ -1031,6 +1783,7 @@ async def open_seele(
                 retry_delay_seconds=retry_delay_seconds,
                 exclude_sources=exclude_sources,
                 exclude_same_problem=exclude_same_problem,
+                stock_compat=normalized_compat,
             )
         finally:
             await _stop_daemons(scratch)

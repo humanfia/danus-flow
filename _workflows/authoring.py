@@ -10,7 +10,7 @@ from hmz.flows import FlowContext
 
 from _core.factgraph import Fact, FactGraph
 from _core.fs import EnvFS
-from _seele.runtime import Workspace
+from _seele.runtime import StockCompatMode, Workspace, resolve_stock_compat_setting
 from _workflows.tools import AuthorAgent, SummarizerAgent
 
 # Patterns forbidden from leaking into the isolated Summarizer context/output.
@@ -19,9 +19,9 @@ _HEX16_RUN_RE = re.compile(r"[0-9a-f]{16,}")
 _HEX16_EXACT_RE = re.compile(r"^[0-9a-f]{16}$")
 _DANUS_MOD_RE = re.compile(r"\bDanus\.F_[0-9a-fA-F]+\b")
 _SWARM_TERMS_RE = re.compile(
-    r"\b(fact_id|fact_submit|fact_revoke|fact_search|gm_add|gm_search|"
+    r"\b(fact_id|fact_submit|fact_revoke|fact_search|lean_build|gm_add|gm_search|"
     r"GlobalMemory|FactGraph|master_guidance|elaboration|MainAgent|"
-    r"WorkerAgent|Outworlder|worker-\d+|Seele)\b",
+    r"WorkerAgent|Outworlder|worker-\d+|Seele|scheme_c_v3)\b",
     re.IGNORECASE,
 )
 _HORIZONTAL_SPACE_RE = re.compile(r"[^\S\n]{2,}")
@@ -145,8 +145,10 @@ async def run_human_summary(
     workspace: Workspace,
     ctx: FlowContext,
     output_path: str = "reports/human_summary.md",
+    stock_compat: StockCompatMode = "auto",
 ) -> dict[str, Any]:
     """Isolated ``human_summary`` sub-flow: feeds only scrubbed math to ``SummarizerAgent``."""
+    resolved_compat = resolve_stock_compat_setting(stock_compat)
     fs = EnvFS(workspace)
     fact_graph = FactGraph(fs)
 
@@ -180,6 +182,7 @@ async def run_human_summary(
     if ctx.state is not None:
         ctx.state["summary_path"] = output_path
         ctx.state["facts_summarized"] = len(closure)
+        ctx.state["stock_compat"] = resolved_compat
 
     return {
         "status": "ok",
@@ -263,8 +266,10 @@ async def run_write_paper(
     ctx: FlowContext,
     title: str = "Formalized Mathematical Results",
     output_path: str = "paper/main.tex",
+    stock_compat: StockCompatMode = "auto",
 ) -> dict[str, Any]:
     """Isolated ``write_paper`` sub-flow: renders verified FactGraph closure to LaTeX."""
+    resolved_compat = resolve_stock_compat_setting(stock_compat)
     fs = EnvFS(workspace)
     fact_graph = FactGraph(fs)
 
@@ -302,6 +307,7 @@ async def run_write_paper(
     if ctx.state is not None:
         ctx.state["paper_path"] = output_path
         ctx.state["certificates"] = certificates
+        ctx.state["stock_compat"] = resolved_compat
 
     return {
         "status": "ok",

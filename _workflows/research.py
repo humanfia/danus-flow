@@ -11,7 +11,14 @@ from hmz.flows import FlowContext, Markdown, Outworlder
 from _core.factgraph import FactGraph
 from _core.fs import EnvFS
 from _core.memory import GlobalMemory, LocalMemory
-from _seele.runtime import SeeleClient, SeeleNode, SeeleNodePool, Workspace, open_seele
+from _seele.runtime import (
+    SeeleClient,
+    SeeleNode,
+    SeeleNodePool,
+    StockCompatMode,
+    Workspace,
+    open_seele,
+)
 from _workflows.tools import (
     DanusRuntimeContext,
     MainAgent,
@@ -220,7 +227,9 @@ async def _run_one_worker(
             "## Instructions\n"
             "- Use `seele_search`, `fact_search`, and `gm_search` to ground your work.\n"
             f"- Submit kernel-verified Lean 4 lemmas or the target theorem via `fact_submit` "
-            f"(pass `author={worker_id!r}`, zero `sorry`, standard axioms only; set `is_target=true` iff proving the target).\n"
+            f"(pass `author={worker_id!r}`, zero `sorry`, standard axioms only, Stock Lean `scheme_c_v3` clean; "
+            "set `is_target=true` iff proving the full target and `Submission.lean` / `Solution.lean` are 0-sorry).\n"
+            "- Use `lean_build` to verify `Submission.lean` + `Solution.lean` under Stock Lean (`scheme_c_v3`) without `Challenge.lean`.\n"
             "- Coordinate strictly through `FactGraph` (`Danus/F_<fact_id>.lean` via `fact_submit`) "
             "and `GlobalMemory` (`gm_add` with `author="
             f"{worker_id!r}`); do NOT create uncoordinated scratch `.lean` files across `Submission/`.\n"
@@ -271,6 +280,7 @@ async def run_research(
     exclude_sources: Sequence[str] = (),
     exclude_same_problem: str = "",
     deny_paths: Sequence[str] = (),
+    stock_compat: StockCompatMode = "auto",
 ) -> dict[str, Any]:
     """Run the Formal-Danus research loop with resumable state persistence."""
     main = narrow_agent_deny_paths(main, deny_paths)
@@ -329,9 +339,11 @@ async def run_research(
         max_infra_retries=max_infra_retries,
         exclude_sources=exclude_sources,
         exclude_same_problem=exclude_same_problem,
+        stock_compat=stock_compat,
     ) as seele_client:
         if state is not None:
             state["seele_tier"] = seele_client.tier
+            state["stock_compat"] = seele_client.effective_stock_compat
 
         runtime_ctx = DanusRuntimeContext(
             problem_id=resolved_project_id,
@@ -419,12 +431,20 @@ async def run_research(
                 # 3. Check target theorem closure before launching another worker wave
                 targets = await fact_graph.target_facts()
                 if targets:
-                    rounds_done = round_index
-                    if state is not None:
-                        state["round"] = rounds_done
-                        state["completed"] = True
-                        state["target_fact_ids"] = [f.fact_id for f in targets]
-                    break
+                    root_gate = await fact_graph.verify_workspace_target(
+                        seele=seele_client,
+                        global_memory=global_memory,
+                        author="main",
+                        check_nanoda=True,
+                    )
+                    if root_gate["ok"]:
+                        rounds_done = round_index
+                        if state is not None:
+                            state["round"] = rounds_done
+                            state["completed"] = True
+                            state["target_fact_ids"] = [f.fact_id for f in targets]
+                        break
+                    targets = await fact_graph.target_facts()
 
                 # 4. Optional Outworlder progress update & non-blocking steering
                 if (
@@ -483,6 +503,15 @@ async def run_research(
 
                 rounds_done = round_index + 1
                 targets = await fact_graph.target_facts()
+                if targets:
+                    root_gate = await fact_graph.verify_workspace_target(
+                        seele=seele_client,
+                        global_memory=global_memory,
+                        author="main",
+                        check_nanoda=True,
+                    )
+                    if not root_gate["ok"]:
+                        targets = await fact_graph.target_facts()
                 if state is not None:
                     state["round"] = rounds_done
                     state["target_fact_ids"] = [f.fact_id for f in targets]
@@ -494,6 +523,15 @@ async def run_research(
 
             active_final = await fact_graph.active_facts()
             targets_final = await fact_graph.target_facts()
+            if targets_final:
+                final_gate = await fact_graph.verify_workspace_target(
+                    seele=seele_client,
+                    global_memory=global_memory,
+                    author="main",
+                    check_nanoda=True,
+                )
+                if not final_gate["ok"]:
+                    targets_final = await fact_graph.target_facts()
             if state is not None:
                 state["completed"] = bool(targets_final) or rounds_done >= max_rounds
                 state["target_fact_ids"] = [f.fact_id for f in targets_final]
@@ -503,6 +541,7 @@ async def run_research(
                 "project_id": resolved_project_id,
                 "rounds_completed": rounds_done,
                 "seele_tier": seele_client.tier,
+                "stock_compat": seele_client.effective_stock_compat,
                 "active_fact_count": len(active_final),
                 "target_fact_ids": [f.fact_id for f in targets_final],
                 "worker_efforts": efforts,

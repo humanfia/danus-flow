@@ -9,10 +9,14 @@ from _seele.runtime import (
     SeeleModuleResult,
     SeeleNode,
     SeeleNodePool,
+    SeeleSchemeCResult,
     SeeleSearchHit,
     SeeleTier,
+    StockCompatMode,
     Workspace,
+    normalize_stock_compat,
     open_seele,
+    resolve_stock_compat_setting,
 )
 
 __all__ = [
@@ -22,8 +26,12 @@ __all__ = [
     "SeeleModuleResult",
     "SeeleNode",
     "SeeleNodePool",
+    "SeeleSchemeCResult",
     "SeeleSearchHit",
     "SeeleTier",
+    "StockCompatMode",
     "Workspace",
+    "normalize_stock_compat",
     "open_seele",
+    "resolve_stock_compat_setting",
 ]

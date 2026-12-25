@@ -257,6 +257,20 @@ class SeeleSearchInput(BaseModel):
     limit: int = Field(default=10, ge=1, le=50)
 
 
+class LeanBuildInput(BaseModel):
+    target: str = Field(
+        default="Submission.lean",
+        description=(
+            "Workspace-relative Lean target (`Submission.lean`, `Solution.lean`, "
+            "`Submission/F_<id>.lean`, or `Danus/F_<id>.lean`; excludes `Challenge.lean`)."
+        ),
+    )
+    check_nanoda: bool = Field(
+        default=False,
+        description="Also run Nanoda independent typechecker when supported.",
+    )
+
+
 # ---------------------------------------------------------------------------
 # Tool Handlers
 # ---------------------------------------------------------------------------
@@ -341,6 +355,15 @@ async def _handle_seele_search(args: SeeleSearchInput) -> list[dict[str, Any]]:
     return [h.to_dict() for h in hits]
 
 
+async def _handle_lean_build(args: LeanBuildInput) -> dict[str, Any]:
+    ctx = _require_ctx()
+    return await ctx.fact_graph.verify_workspace_module(
+        seele=ctx.seele,
+        target=args.target,
+        check_nanoda=args.check_nanoda,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Role-Gated FakeTool Definitions
 # ---------------------------------------------------------------------------
@@ -366,7 +389,7 @@ GM_SEARCH_TOOL = FakeTool(
 )
 FACT_SUBMIT_TOOL = FakeTool(
     name="fact_submit",
-    about="Submit a candidate Lean 4 fact through Seele kernel verification into FactGraph.",
+    about="Submit a candidate Lean 4 fact through Seele + Stock Lean verification into FactGraph.",
     call=_handle_fact_submit,
     takes=FactSubmitInput,
 )
@@ -388,6 +411,15 @@ SEELE_SEARCH_TOOL = FakeTool(
     call=_handle_seele_search,
     takes=SeeleSearchInput,
 )
+LEAN_BUILD_TOOL = FakeTool(
+    name="lean_build",
+    about=(
+        "Verify workspace Lean module(s) (`Submission`, `Solution`, or a `.lean` path) "
+        "via Seele with Stock Lean (`scheme_c_v3`) compatibility, excluding `Challenge.lean`."
+    ),
+    call=_handle_lean_build,
+    takes=LeanBuildInput,
+)
 
 # Strict Danus role separation tables
 WORKER_TOOLS: tuple[FakeTool, ...] = (
@@ -396,6 +428,7 @@ WORKER_TOOLS: tuple[FakeTool, ...] = (
     FACT_SUBMIT_TOOL,
     FACT_SEARCH_TOOL,
     SEELE_SEARCH_TOOL,
+    LEAN_BUILD_TOOL,
 )
 
 MAIN_TOOLS: tuple[FakeTool, ...] = (
