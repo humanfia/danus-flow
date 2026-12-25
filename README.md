@@ -25,13 +25,13 @@
 
 ```bash
 # Run Formal-Danus research swarm (zero-config local Seele or SEELE_ENDPOINT)
-hmz run -f danus_flow:research "Prove that every even integer > 2 ..."
+hmz exec -f danus_flow:research "Prove that every even integer > 2 ..."
 
 # Generate a LaTeX paper citing exact Lean 4 certificates
-hmz run -f danus_flow:write_paper "Prove that ..."
+hmz exec -f danus_flow:write_paper "Prove that ..."
 
 # Generate a clean human-readable mathematical summary
-hmz run -f danus_flow:human_summary "Prove that ..."
+hmz exec -f danus_flow:human_summary "Prove that ..."
 ```
 
 ## Development

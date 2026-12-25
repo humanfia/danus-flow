@@ -840,8 +840,23 @@ async def _resolve_tier1_endpoint(spec: str, stack: AsyncExitStack) -> str:
             SeeleServiceSession = None
 
         if SeeleServiceSession is not None:
-            session = await stack.enter_async_context(SeeleServiceSession(service_name))
-            return str(session.endpoint)
+            try:
+                session = await stack.enter_async_context(
+                    SeeleServiceSession(service_name)
+                )
+                return str(session.endpoint)
+            except Exception as primary_exc:
+                fallback = _StandaloneServiceBridge(service_name)
+                svc_file = (
+                    fallback._resolve_state_root() / service_name / "service.json"
+                )
+                if not svc_file.is_file():
+                    raise primary_exc
+                try:
+                    bridge = await stack.enter_async_context(fallback)
+                    return bridge.endpoint
+                except Exception:
+                    raise primary_exc from None
 
         bridge = await stack.enter_async_context(_StandaloneServiceBridge(service_name))
         return bridge.endpoint

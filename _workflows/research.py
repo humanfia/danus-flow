@@ -33,18 +33,130 @@ def _default_project_id(task: str) -> str:
     return f"danus_{digest}"
 
 
-def _format_facts_brief(facts: list[Fact]) -> str:
+def _clip(text: str, limit: int) -> str:
+    """Keep both the hypotheses and the conclusion of oversized text."""
+    if len(text) <= limit:
+        return text
+    if limit <= 1:
+        return "…"[: max(0, limit)]
+    head = limit // 2
+    tail = limit - head - 1
+    return text[:head] + "…" + (text[-tail:] if tail else "")
+
+
+def _format_facts_brief(facts: list[Fact], *, max_chars: int = 360_000) -> str:
+    """Preserve targets, then spend detail on recent facts and unconsumed tips."""
+    if max_chars <= 0:
+        return ""
     if not facts:
-        return "(no verified facts yet)"
-    lines = []
-    for fact in facts:
+        return _clip("(no verified facts yet)", max_chars)
+
+    def prefix(fact: Fact) -> str:
         tag = " [TARGET]" if fact.is_target else ""
         preds = f" <- [{', '.join(fact.predecessors)}]" if fact.predecessors else ""
-        lines.append(
+        return (
             f"- {fact.fact_id} ({fact.lean_module}.{fact.theorem_name}){tag}{preds}: "
-            f"{fact.statement}"
         )
+
+    headers = [prefix(f) for f in facts]
+    if (
+        sum(len(h) + len(f.statement) + 1 for h, f in zip(headers, facts, strict=True))
+        <= max_chars + 1
+    ):
+        return "\n".join(h + f.statement for h, f in zip(headers, facts, strict=True))
+
+    target_pairs = [(h, f) for h, f in zip(headers, facts, strict=True) if f.is_target]
+    lines = [h + f.statement for h, f in target_pairs]
+    room = max_chars + 1 - sum(len(line) + 1 for line in lines)
+    if room < 0:
+        # Proportionally clip oversized target statements so max_chars is always honored.
+        per_target = max(1, (max_chars + 1) // max(1, len(target_pairs)) - 1)
+        clipped_targets = [
+            _clip(h + " ".join(f.statement.split()), per_target)
+            for h, f in target_pairs
+        ]
+        return _clip("\n".join(clipped_targets), max_chars)
+
+    note = (
+        f"Compact index of {len(facts)} facts (previews or IDs only where needed; "
+        "some rows may be omitted). Inspect full statements via `fact_search` "
+        "or `Danus/F_<fact_id>.lean` in the workspace."
+    )
+    if room < len(note) + 1:
+        if not lines:
+            return _clip(
+                "Inspect facts via `fact_search` or `Danus/F_<fact_id>.lean`.",
+                max_chars,
+            )
+        return "\n".join(lines)
+    lines.append(note)
+    room -= len(note) + 1
+
+    # active_facts() is sorted by hash, not creation time. Reserve space for an
+    # ID per fact before adding statement detail. If even IDs overflow, keep tips first.
+    consumed = {p for f in facts for p in f.predecessors}
+    order = sorted(
+        (i for i, f in enumerate(facts) if not f.is_target),
+        key=lambda i: (facts[i].created_utc, i),
+        reverse=True,
+    )
+    recent = set(order[:32])
+    order.sort(key=lambda i: i not in recent and facts[i].fact_id in consumed)
+    rows: dict[int, str] = {}
+    for i in order:
+        row = f"- {facts[i].fact_id}"
+        if len(row) + 1 > room:
+            break
+        rows[i] = row
+        room -= len(row) + 1
+
+    # Include certificates, edges and short statement previews across the graph.
+    # On very large graphs degrade older entries to IDs, not broken certificates.
+    detail_reserve = min(120_000, room // 3)
+    for i, row in rows.items():
+        preview = headers[i] + _clip(" ".join(facts[i].statement.split()), 48)
+        extra = len(preview) - len(row)
+        if extra <= room - detail_reserve:
+            rows[i] = preview
+            room -= extra
+    for i, row in rows.items():
+        available = room + len(row) - len(headers[i])
+        if available < 49:
+            continue
+        statement = " ".join(facts[i].statement.split())
+        rows[i] = headers[i] + _clip(statement, min(available, 3_000))
+        room -= len(rows[i]) - len(row)
+    lines.extend(rows.values())
     return "\n".join(lines)
+
+
+async def _next_worker_round(fs: EnvFS, worker_count: int) -> int:
+    """A fresh journal may reuse a workspace. Never skip a partially finished wave."""
+    completed: set[int] | None = None
+    for idx in range(1, worker_count + 1):
+        worker_id = f"worker-{idx}"
+        entries = await LocalMemory(fs, worker_id).tail(limit=100)
+        rounds = {
+            e["round"]
+            for e in entries
+            if e.get("worker_id") == worker_id
+            and type(e.get("round")) is int
+            and e["round"] >= 0
+            and e.get("note")
+        }
+        completed = rounds if completed is None else completed & rounds
+        if not completed:
+            return 0
+    return max(completed or {-1}) + 1
+
+
+def _checked_prompt(prompt: str) -> str:
+    # Never silently truncate guard notices, instructions or target facts.
+    if len(prompt) >= 500_000:
+        raise ValueError(
+            "Research prompt exceeds budget; check project and guard configuration"
+        )
+    return prompt
 
 
 def _worker_effort_schedule(worker_count: int, xhigh_workers: int | None) -> list[str]:
@@ -78,15 +190,19 @@ async def _run_one_worker(
         latest_elab = await global_memory.latest(kind="elaboration", limit=1)
         active_facts = await fact_graph.active_facts()
 
-        guidance_text = (
-            "\n".join(f"- {e.title}: {e.body}" for e in latest_guidance) or "(none yet)"
+        guidance_text = _clip(
+            "\n".join(f"- {e.title}: {e.body}" for e in latest_guidance)
+            or "(none yet)",
+            32_000,
         )
-        elab_text = (
-            "\n".join(f"- {e.title}: {e.body}" for e in latest_elab) or "(none yet)"
+        elab_text = _clip(
+            "\n".join(f"- {e.title}: {e.body}" for e in latest_elab) or "(none yet)",
+            24_000,
         )
-        local_text = (
+        local_text = _clip(
             "\n".join(f"- [r{n['round']}] {n['note']}" for n in prior_notes)
-            or "(empty)"
+            or "(empty)",
+            8_000,
         )
         guard_notice = seele_client.anti_copy_prompt_notice()
 
@@ -114,7 +230,9 @@ async def _run_one_worker(
 
         with bind_author(worker_id):
             session = await worker.spawn()
-            reply = await worker.run(prompt, session=session, env=workspace)
+            reply = await worker.run(
+                _checked_prompt(prompt), session=session, env=workspace
+            )
 
         note_text = str(reply or "").strip() or "completed round without text reply"
         await local_mem.append(
@@ -179,7 +297,12 @@ async def run_research(
             "PROBLEM.md", f"# Problem ({resolved_project_id})\n\n{task}\n"
         )
 
-    start_round = int(state["round"]) if state is not None and "round" in state else 0
+    start_round = (
+        int(state["round"])
+        if state is not None and "round" in state
+        else await _next_worker_round(fs, worker_count)
+    )
+    task = _clip(task, 52_000)
     if state is not None and state.get("completed"):
         targets = await fact_graph.target_facts()
         active = await fact_graph.active_facts()
@@ -226,7 +349,7 @@ async def run_research(
                     active_now = await fact_graph.active_facts()
                     oracle_session = await oracle.spawn()
                     oracle_reply = await oracle.run(
-                        (
+                        _checked_prompt(
                             f"# Formal-Danus Oracle Consultation (round {round_index})\n\n"
                             f"## Problem\n{task}\n\n"
                             f"## Verified Facts\n{_format_facts_brief(active_now)}\n\n"
@@ -236,17 +359,22 @@ async def run_research(
                         session=oracle_session,
                         env=workspace,
                     )
-                    oracle_advice = str(oracle_reply or "").strip()
+                    oracle_advice = _clip(str(oracle_reply or "").strip(), 32_000)
 
                 # 2. MainAgent strategy turn (elaboration + master_guidance + optional revoke)
                 active_facts = await fact_graph.active_facts()
-                recent_gm = await global_memory.latest(limit=10)
-                gm_summary = (
+                recent_notes = await global_memory.latest(
+                    exclude_kinds=("verification",), limit=10
+                )
+                recent_verif = await global_memory.latest(kind="verification", limit=2)
+                recent_gm = [*recent_notes, *recent_verif]
+                gm_summary = _clip(
                     "\n".join(
                         f"- [{e.kind}/{e.status}] ({e.author}) {e.title}: {e.body}"
                         for e in recent_gm
                     )
-                    or "(no global memory entries yet)"
+                    or "(no global memory entries yet)",
+                    32_000,
                 )
                 main_prompt = (
                     f"# Formal-Danus MainAgent Strategy Turn (round={round_index})\n\n"
@@ -270,7 +398,9 @@ async def run_research(
                 with bind_author("main"):
                     main_session = await main.spawn()
                     main_reply = await main.run(
-                        main_prompt, session=main_session, env=workspace
+                        _checked_prompt(main_prompt),
+                        session=main_session,
+                        env=workspace,
                     )
 
                 # Ensure round has at least a recorded strategy entry if MainAgent only replied in prose

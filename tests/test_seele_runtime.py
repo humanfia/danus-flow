@@ -366,3 +366,83 @@ async def test_seele_search_exclude_same_problem_and_sources_preserves_mathlib()
         "Danus.F_1234.local_lem",
     ]
     assert "direct_summand" in client.anti_copy_prompt_notice()
+
+
+async def test_open_seele_service_spec_falls_back_to_standalone_bridge_when_sandbox_blocks_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import types
+
+    secret_token = "b" * 64
+    seen_paths: list[str] = []
+
+    async def _gw(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            raw = await reader.readuntil(b"\r\n\r\n")
+            head = raw.decode("utf-8", "replace").splitlines()
+            headers = {
+                k.strip().lower(): v.strip()
+                for ln in head[1:]
+                if ":" in ln
+                for k, v in [ln.split(":", 1)]
+            }
+            content_len = int(headers.get("content-length", "0") or 0)
+            if content_len > 0:
+                await reader.readexactly(content_len)
+            seen_paths.append(head[0].split()[1])
+            body = b'{"ok":true,"lease_id":"sandbox-lease","ttl_seconds":60}'
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
+                + body
+            )
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    gateway = await asyncio.start_server(_gw, host="127.0.0.1", port=0)
+    gw_port = gateway.sockets[0].getsockname()[1]
+    try:
+        svc_dir = tmp_path / "sandboxed-svc"
+        svc_dir.mkdir(parents=True)
+        (svc_dir / "service.json").write_text(
+            json.dumps({"endpoint_url": f"http://127.0.0.1:{gw_port}"}),
+            encoding="utf-8",
+        )
+        (svc_dir / "token").write_text(secret_token + "\n", encoding="utf-8")
+
+        class _BrokenSandboxedSession:
+            def __init__(self, _name: str) -> None:
+                pass
+
+            async def __aenter__(self) -> Any:
+                raise PermissionError("Landlock blocked '/' directory open")
+
+            async def __aexit__(self, *_exc: object) -> None:
+                pass
+
+        fake_pkg = types.ModuleType("hmzprover")
+        fake_sub = types.ModuleType("hmzprover.seele_service")
+        fake_cli = types.ModuleType("hmzprover.seele_service.client")
+        fake_cli.SeeleServiceSession = _BrokenSandboxedSession  # type: ignore[attr-defined]
+
+        monkeypatch.setenv("SEELE_SERVICE_STATE_DIR", str(tmp_path))
+        monkeypatch.setitem(sys.modules, "hmzprover", fake_pkg)
+        monkeypatch.setitem(sys.modules, "hmzprover.seele_service", fake_sub)
+        monkeypatch.setitem(sys.modules, "hmzprover.seele_service.client", fake_cli)
+
+        ws = _FakeShellEnv()
+        async with open_seele(
+            ws,  # type: ignore[arg-type]
+            endpoint="@service:sandboxed-svc",
+            account="sandbox_proj",
+        ) as client:
+            assert client.tier == "existing"
+            assert client.endpoint.startswith("tcp://127.0.0.1:")
+
+        assert "/leases/acquire" in seen_paths
+        assert "/leases/release" in seen_paths
+    finally:
+        gateway.close()
+        await gateway.wait_closed()

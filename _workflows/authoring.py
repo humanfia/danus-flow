@@ -15,6 +15,8 @@ from _workflows.tools import AuthorAgent, SummarizerAgent
 
 # Patterns forbidden from leaking into the isolated Summarizer context/output.
 _HEX16_RE = re.compile(r"\b[0-9a-f]{16}\b")
+_HEX16_RUN_RE = re.compile(r"[0-9a-f]{16,}")
+_HEX16_EXACT_RE = re.compile(r"^[0-9a-f]{16}$")
 _DANUS_MOD_RE = re.compile(r"\bDanus\.F_[0-9a-fA-F]+\b")
 _SWARM_TERMS_RE = re.compile(
     r"\b(fact_id|fact_submit|fact_revoke|fact_search|gm_add|gm_search|"
@@ -22,23 +24,40 @@ _SWARM_TERMS_RE = re.compile(
     r"WorkerAgent|Outworlder|worker-\d+|Seele)\b",
     re.IGNORECASE,
 )
+_HORIZONTAL_SPACE_RE = re.compile(r"[^\S\n]{2,}")
+_EXCESS_BLANK_LINES_RE = re.compile(r"\n{3,}")
 
 
 def _scrub_text(text: str) -> str:
-    """Remove internal fact_ids, module names, and swarm jargon from prose."""
+    """Remove internal fact_ids, module names, and swarm jargon while preserving Markdown."""
     cleaned = _DANUS_MOD_RE.sub("a verified lemma", text or "")
     cleaned = _HEX16_RE.sub("a prior result", cleaned)
     cleaned = _SWARM_TERMS_RE.sub("verified mathematics", cleaned)
-    return re.sub(r"\s{2,}", " ", cleaned).strip()
+    cleaned = "\n".join(
+        _HORIZONTAL_SPACE_RE.sub(" ", ln).rstrip() for ln in cleaned.splitlines()
+    )
+    return _EXCESS_BLANK_LINES_RE.sub("\n\n", cleaned).strip()
 
 
 def assert_no_swarm_leakage(text: str, *, fact_ids: list[str] | None = None) -> None:
     """Raise ``ValueError`` if any ``fact_id`` or internal swarm vocabulary appears in ``text``."""
-    for fid in fact_ids or []:
-        if fid and fid in text:
-            raise ValueError(
-                f"swarm leakage detected: fact_id {fid!r} found in summary"
+    if fact_ids:
+        hex16_substrings: set[str] = set()
+        for run in _HEX16_RUN_RE.findall(text):
+            for idx in range(len(run) - 15):
+                hex16_substrings.add(run[idx : idx + 16])
+        for fid in fact_ids:
+            if not fid:
+                continue
+            matched = (
+                fid in hex16_substrings
+                if _HEX16_EXACT_RE.fullmatch(fid)
+                else fid in text
             )
+            if matched:
+                raise ValueError(
+                    f"swarm leakage detected: fact_id {fid!r} found in summary"
+                )
     match = _DANUS_MOD_RE.search(text)
     if match:
         raise ValueError(
@@ -51,20 +70,51 @@ def assert_no_swarm_leakage(text: str, *, fact_ids: list[str] | None = None) -> 
         )
 
 
-def scrub_facts_for_summary(facts: list[Fact], glossary: dict[str, str]) -> str:
+def _bounded_closure(intro: str, blocks: list[tuple[bool, str]], max_chars: int) -> str:
+    """Prefer the main theorems and nearby dependencies, retaining topological order."""
+    if max_chars <= 0:
+        return ""
+    if len(intro) + sum(len(text) + 2 for _, text in blocks) <= max_chars:
+        parts = [p for p in (intro, *(text for _, text in blocks)) if p]
+        return "\n\n".join(parts).strip()
+    note = "Selected results only; some definitions or proof details may be omitted."
+    if max_chars <= len(note) + 2:
+        return note[:max_chars]
+    left = max_chars - len(note) - 2
+    intro = intro[: left // 8]
+    left -= len(intro)
+    selected: dict[int, str] = {}
+    for idx in sorted(reversed(range(len(blocks))), key=lambda i: not blocks[i][0]):
+        target, block = blocks[idx]
+        if left <= 3:
+            break
+        if len(block) + 2 > left:
+            if not target and selected:
+                continue
+            block = block[: left - 3] + "…"
+        selected[idx] = block
+        left -= len(block) + 2
+    head_parts = [p for p in (note, intro) if p]
+    return "\n\n".join([*head_parts, *(selected[i] for i in sorted(selected))])
+
+
+def scrub_facts_for_summary(
+    facts: list[Fact], glossary: dict[str, str], *, max_chars: int = 600_000
+) -> str:
     """Render verified facts into clean mathematical exposition with zero swarm metadata."""
     sections: list[str] = []
     if glossary:
         gloss_lines = ["## Notation & Definitions"]
         for sym in sorted(glossary):
-            gloss_lines.append(f"- `{sym}`: {_scrub_text(glossary[sym])}")
+            gloss_lines.append(f"- `{_scrub_text(sym)}`: {_scrub_text(glossary[sym])}")
         sections.append("\n".join(gloss_lines))
 
     if not facts:
         sections.append("## Verified Results\n(No verified results recorded yet.)")
-        return "\n\n".join(sections)
+        return _bounded_closure("\n\n".join(sections), [], max_chars)
 
-    res_lines = ["## Verified Results"]
+    sections.append("## Verified Results")
+    blocks: list[tuple[bool, str]] = []
     lemma_idx = 0
     for fact in facts:
         if fact.is_target:
@@ -72,14 +122,13 @@ def scrub_facts_for_summary(facts: list[Fact], glossary: dict[str, str]) -> str:
         else:
             lemma_idx += 1
             heading = f"### Lemma {lemma_idx}"
-        res_lines.append(heading)
-        res_lines.append(f"**Statement:** {_scrub_text(fact.statement)}")
+        res_lines = [heading, f"**Statement:** {_scrub_text(fact.statement)}"]
         if fact.intuition.strip():
             res_lines.append(f"**Proof Idea:** {_scrub_text(fact.intuition)}")
         else:
             res_lines.append(f"**Formal Proof Outline:** {_scrub_text(fact.proof)}")
-    sections.append("\n\n".join(res_lines))
-    return "\n\n".join(sections)
+        blocks.append((fact.is_target, "\n\n".join(res_lines)))
+    return _bounded_closure("\n\n".join(sections), blocks, max_chars)
 
 
 async def _load_problem(fs: EnvFS, task: str) -> str:
@@ -101,7 +150,7 @@ async def run_human_summary(
     fs = EnvFS(workspace)
     fact_graph = FactGraph(fs)
 
-    problem_text = _scrub_text(await _load_problem(fs, task))
+    problem_text = _scrub_text(await _load_problem(fs, task))[:80_000]
     targets = await fact_graph.target_facts()
     root_ids = [t.fact_id for t in targets] if targets else None
     closure = await fact_graph.topological_closure(root_ids=root_ids)
@@ -140,13 +189,15 @@ async def run_human_summary(
     }
 
 
-def _render_closure_for_paper(facts: list[Fact], glossary: dict[str, str]) -> str:
+def _render_closure_for_paper(
+    facts: list[Fact], glossary: dict[str, str], *, max_chars: int = 600_000
+) -> str:
     """Format topological FactGraph closure with exact Lean 4 certificates for ``AuthorAgent``."""
-    blocks: list[str] = []
+    blocks: list[tuple[bool, str]] = []
+    intro = ""
     if glossary:
-        blocks.append(
-            "## Glossary\n"
-            + "\n".join(f"- `{k}`: {v}" for k, v in sorted(glossary.items()))
+        intro = "## Glossary\n" + "\n".join(
+            f"- `{k}`: {v}" for k, v in sorted(glossary.items())
         )
 
     for idx, fact in enumerate(facts, start=1):
@@ -158,7 +209,7 @@ def _render_closure_for_paper(facts: list[Fact], glossary: dict[str, str]) -> st
             if fact.external_refs
             else "[]"
         )
-        blocks.append(
+        block = (
             f"### {role} — Certificate: {cert}\n"
             f"- Predecessors: {preds}\n"
             f"- Statement: {fact.statement}\n"
@@ -166,7 +217,10 @@ def _render_closure_for_paper(facts: list[Fact], glossary: dict[str, str]) -> st
             + (f"- Intuition: {fact.intuition}\n" if fact.intuition else "")
             + f"- External refs: {refs}"
         )
-    return "\n\n".join(blocks) if blocks else "(No verified facts in FactGraph.)"
+        blocks.append((fact.is_target, block))
+    if not blocks and not intro:
+        intro = "(No verified facts in FactGraph.)"
+    return _bounded_closure(intro, blocks, max_chars)
 
 
 def _fallback_latex_manuscript(problem_text: str, facts: list[Fact], title: str) -> str:
@@ -225,8 +279,8 @@ async def run_write_paper(
 
     prompt = (
         "# LaTeX Manuscript Authoring Request\n\n"
-        f"## Title\n{title}\n\n"
-        f"## Problem Statement\n{problem_text}\n\n"
+        f"## Title\n{title[:4_000]}\n\n"
+        f"## Problem Statement\n{problem_text[:80_000]}\n\n"
         f"## Verified Fact-Graph Closure ({len(closure)} facts)\n{closure_md}\n\n"
         "## Instructions\n"
         "- Compose a clean, publication-grade LaTeX manuscript (`\\documentclass{article}`).\n"

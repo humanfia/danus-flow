@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -10,10 +11,16 @@ from hmz.flows import ExecResult, FakeToolAgentMixin, SessionError
 from hmz.sdk.faking import FakeAgentDriver, FakeEnvDriver, FakeOutworlder, run_fake
 
 import __init__ as danus_flow
-from _core.factgraph import FactGraph
+from _core.factgraph import Fact, FactGraph
 from _core.fs import EnvFS
 from _core.memory import GlobalMemory
-from _workflows.authoring import assert_no_swarm_leakage
+from _workflows.authoring import (
+    _render_closure_for_paper,
+    _scrub_text,
+    assert_no_swarm_leakage,
+    scrub_facts_for_summary,
+)
+from _workflows.research import _format_facts_brief, _next_worker_round
 from _workflows.tools import main_tool_names, worker_tool_names
 
 if TYPE_CHECKING:
@@ -51,6 +58,201 @@ def _mock_seele_env(*, seed_files: dict[str, str] | None = None) -> FakeEnvDrive
         return ExecResult(returncode=0, stdout="", stderr="")
 
     return FakeEnvDriver(files=seed_files or {}, run=handle_cmd)
+
+
+def _manifold_fact(i: int) -> Fact:
+    statement = (
+        "forall (M : Type) [TopologicalSpace M] [ChartedSpace Real M] "
+        "[IsManifold (modelWithCornersSelf Real Real) top M], " * 15
+    )[:1188] + f"idx_{i:08d}"
+    assert len(statement) == 1200
+    fid = f"a{i:015x}"
+    pred_id = f"a{i - 1:015x}"
+    return Fact.from_dict(
+        {
+            "fact_id": fid,
+            "theorem_name": f"manifold_lemma_{i}",
+            "created_utc": f"{i:08d}",
+            "statement": statement,
+            "proof": "formal proof" * 100,
+            "predecessors": [pred_id] if i % 10 else [],
+        }
+    )
+
+
+@pytest.mark.parametrize("count", [1000, 2500, 4200, 5000])
+async def test_big_graph_prompt_limits_and_workspace_resume(count: int) -> None:
+    facts = [_manifold_fact(i) for i in range(count)]
+    seed = {
+        FactGraph.INDEX_PATH: json.dumps(
+            {"active": {f.fact_id: f.to_dict() for f in facts}},
+            ensure_ascii=False,
+        ),
+        "local_memory/worker-1.jsonl": json.dumps(
+            {"worker_id": "worker-1", "round": 0, "note": "n" * 90_000}
+        ),
+        GlobalMemory.ENTRIES_PATH: "\n".join(
+            json.dumps({"kind": k, "title": k, "body": "a" * 200_000})
+            for k in ("elaboration", "master_guidance")
+        ),
+    }
+    task = "problem" * 20_000
+    params = {
+        "max_rounds": 2,
+        "worker_count": 1,
+        "outworlder_interval": 0,
+        "seele_endpoint": "unix:///tmp/test-seele.sock",
+    }
+
+    driver = _mock_seele_env(seed_files=seed)
+    loaded_facts = await FactGraph(EnvFS(driver)).active_facts()  # type: ignore[arg-type]
+    assert len(loaded_facts) == count
+    brief = _format_facts_brief(loaded_facts)
+    assert len(brief) <= 360_000
+    assert "fact_search" in brief and "Danus/F_<fact_id>.lean" in brief
+    assert {f.fact_id for f in loaded_facts} <= {
+        s.split()[1] for s in brief.splitlines() if s.startswith("- ")
+    }
+
+    seen: dict[str, int] = {}
+
+    async def capture(prompt: str, **_: Any) -> str:
+        title = prompt.splitlines()[0]
+        assert "round 1" in title or "round=1" in title
+        assert brief in prompt and len(prompt) < 500_000
+        seen[title.split()[2]] = len(prompt)
+        return "advice" * 100_000 if "Oracle" in title else "done"
+
+    await run_fake(
+        danus_flow.research,
+        task,
+        local=driver,
+        params=params,
+        agents={
+            role: FakeAgentDriver(reply=capture, capabilities=(FakeToolAgentMixin,))
+            for role in ("oracle", "main", "worker")
+        },
+    )
+    assert set(seen) == {"Oracle", "MainAgent", "Worker"}
+
+
+def test_compaction_prioritizes_target_recent_and_frontier() -> None:
+    facts = [_manifold_fact(i) for i in range(1000)]
+    facts[10] = replace(facts[10], is_target=True)
+    facts[2] = replace(facts[2], created_utc="99999999")
+    facts[9] = replace(facts[9], created_utc="99999998")
+    brief = _format_facts_brief(facts[::-1])
+    assert "[TARGET]" in brief and facts[10].statement in brief
+    assert facts[2].statement in brief and facts[9].statement in brief
+    assert facts[1].statement not in brief and facts[1].lean_module in brief
+    assert len(_format_facts_brief(facts, max_chars=2000)) <= 2000
+    # Even when max_chars is smaller than a target statement, max_chars is honored
+    assert len(_format_facts_brief([facts[10]], max_chars=200)) <= 200
+    assert _format_facts_brief([facts[0]]).endswith(facts[0].statement)
+
+
+def test_authoring_closure_bounded_markdown_preserved_and_target_retained() -> None:
+    facts = [_manifold_fact(i) for i in range(4200)]
+    facts[-1] = replace(
+        facts[-1], is_target=True, statement="Final mathematical result"
+    )
+    for render in (scrub_facts_for_summary, _render_closure_for_paper):
+        text = render(facts, {"a": "b" * 700_000})
+        assert len(text) <= 600_000
+        assert "Main Theorem" in text and "Final mathematical result" in text
+        assert "omitted" in text
+    scrubbed = scrub_facts_for_summary(facts, {})
+    assert_no_swarm_leakage(scrubbed, fact_ids=[f.fact_id for f in facts])
+
+    # _scrub_text preserves Markdown headings and paragraph breaks while stripping jargon
+    md = _scrub_text(
+        "## Main Section\n\nBy Danus.F_0123456789abcdef and FactGraph:\n\n- item 1\n- item 2"
+    )
+    assert "## Main Section\n\n" in md
+    assert "\n\n- item 1\n- item 2" in md
+    assert_no_swarm_leakage(md, fact_ids=["0123456789abcdef"])
+
+
+async def test_partial_wave_is_not_skipped() -> None:
+    driver = _mock_seele_env(
+        seed_files={
+            f"local_memory/worker-{i}.jsonl": "\n".join(
+                json.dumps({"worker_id": f"worker-{i}", "round": r, "note": "complete"})
+                for r in range(i)
+            )
+            for i in (1, 2)
+        }
+    )
+    assert await _next_worker_round(EnvFS(driver), 2) == 1  # type: ignore[arg-type]
+    assert await _next_worker_round(EnvFS(driver), 3) == 0  # type: ignore[arg-type]
+
+
+async def test_main_prompt_surfaces_non_verification_memory_amid_verification_flood() -> (
+    None
+):
+    gm_lines = [
+        json.dumps(
+            {
+                "entry_id": "obs001",
+                "author": "worker-3",
+                "kind": "obstacle",
+                "status": "open",
+                "title": "Cohomology obstruction",
+                "body": "H^2 vanishing fails without projectivity.",
+            }
+        ),
+        *(
+            json.dumps(
+                {
+                    "entry_id": f"ver{idx:04d}",
+                    "author": "worker-1",
+                    "kind": "verification",
+                    "status": "verified",
+                    "title": f"fact_submit accepted ({idx:016x})",
+                    "body": "Seele verified helper.",
+                }
+            )
+            for idx in range(50)
+        ),
+    ]
+    driver = _mock_seele_env(
+        seed_files={GlobalMemory.ENTRIES_PATH: "\n".join(gm_lines) + "\n"}
+    )
+    seen_main: list[str] = []
+
+    async def main_check(prompt: str, **_: Any) -> str:
+        seen_main.append(prompt)
+        return "Proceed."
+
+    async def worker_done(prompt: str, *, session: Any, **_: Any) -> str:
+        await session.use(
+            "fact_submit",
+            {"statement": "1 = 1", "proof": "rfl", "is_target": True},
+        )
+        return "Done."
+
+    await run_fake(
+        danus_flow.research,
+        "Test high-signal GlobalMemory filtering.",
+        local=driver,
+        params={
+            "project_id": "gm_filter_test",
+            "max_rounds": 1,
+            "worker_count": 1,
+            "outworlder_interval": 0,
+            "seele_endpoint": "unix:///tmp/test-seele.sock",
+        },
+        agents={
+            "main": FakeAgentDriver(
+                reply=main_check, capabilities=(FakeToolAgentMixin,)
+            ),
+            "worker": FakeAgentDriver(
+                reply=worker_done, capabilities=(FakeToolAgentMixin,)
+            ),
+        },
+    )
+    assert seen_main
+    assert "Cohomology obstruction" in seen_main[0]
 
 
 async def test_role_gated_tool_separation_and_research_swarm() -> None:

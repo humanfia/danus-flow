@@ -321,11 +321,14 @@ async def _handle_fact_search(args: FactSearchInput) -> list[dict[str, Any]]:
 async def _handle_fact_revoke(args: FactRevokeInput) -> dict[str, Any]:
     ctx = _require_ctx()
     revoked = await ctx.fact_graph.revoke(args.fact_id, reason=args.reason)
+    preview_ids = ", ".join(revoked[:50])
+    if len(revoked) > 50:
+        preview_ids += f", ... (+{len(revoked) - 50} more)"
     await ctx.global_memory.add(
         author=_resolve_author(ctx, role_default="main"),
         kind="direction",
         title=f"fact_revoke cascade ({args.fact_id})",
-        body=f"Revoked {len(revoked)} fact(s) ({', '.join(revoked)}): {args.reason}",
+        body=f"Revoked {len(revoked)} fact(s) ({preview_ids}): {args.reason}",
         status="open",
         refs=revoked,
     )

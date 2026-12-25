@@ -12,7 +12,8 @@ from typing import Any
 import pytest
 from hmz.flows import ExecResult
 
-from _core.factgraph import FactGraph, compute_fact_id
+from _core.bm25 import BM25Index, bm25_scores, tokenize
+from _core.factgraph import Fact, FactGraph, compute_fact_id, render_lean_module
 from _core.fs import PathFS
 from _core.memory import GLOBAL_KINDS, GlobalMemory, LocalMemory
 from _seele.runtime import SeeleClient
@@ -489,3 +490,224 @@ async def test_concurrent_fact_submit_and_global_memory_race_safety(
     entries = await gm.all_entries()
     # 12 explicit direction entries + 12 verification entries = 24 total
     assert len(entries) == 24
+
+
+async def test_factgraph_scaling_4500_facts_deep_dag_and_cached_bm25(
+    tmp_path: Path,
+) -> None:
+    fs = PathFS(tmp_path)
+    # Build 4,500 facts with a 1,200-deep linear chain (exceeds Python recursion limit)
+    facts: list[Fact] = []
+    for i in range(4500):
+        preds = [f"{i - 1:016x}"] if 0 < i < 1200 else []
+        facts.append(
+            Fact(
+                fact_id=f"{i:016x}",
+                problem_id="scale_proj",
+                author="worker-1",
+                theorem_name=f"scale_lemma_{i}",
+                predecessors=tuple(preds),
+                statement=f"∀ x : Nat, x + {i} = {i} + x",
+                proof="intro x; omega",
+                lean_module=f"Danus.F_{i:016x}",
+                lean_path=f"Danus/F_{i:016x}.lean",
+                intuition="commutativity of addition" if i == 4321 else "",
+                is_target=(i == 1199),
+                created_utc=f"2026-12-25T00:{(i // 60) % 60:02d}:{i % 60:02d}Z",
+            )
+        )
+
+    await fs.write_text(
+        FactGraph.INDEX_PATH,
+        json.dumps(
+            {
+                "active": {f.fact_id: f.to_dict() for f in facts},
+                "revoked": {},
+                "glossary": {},
+            }
+        ),
+    )
+    fg = FactGraph(fs)
+
+    # Iterative topological closure handles 1,200-deep chain without RecursionError
+    chain_closure = await fg.topological_closure(root_ids=[f"{1199:016x}"])
+    assert [f.fact_id for f in chain_closure] == [f"{i:016x}" for i in range(1200)]
+
+    full_closure = await fg.topological_closure()
+    assert len(full_closure) == 4500
+
+    # O(V + E) descendants across 1,200-node chain
+    desc = await fg.descendants(f"{0:016x}")
+    assert len(desc) == 1199
+    assert desc[-1] == f"{1199:016x}"
+
+    # BM25Index matches reference bm25_scores and serves cached FactGraph searches
+    sample_docs = [tokenize(f.statement + " " + f.intuition) for f in facts[:200]]
+    idx = BM25Index.from_docs(sample_docs)
+    assert idx.score_all("commutativity Nat 42") == pytest.approx(
+        bm25_scores("commutativity Nat 42", sample_docs)
+    )
+
+    hits1 = await fg.search("commutativity scale_lemma_4321", limit=5)
+    hits2 = await fg.search("commutativity scale_lemma_4321", limit=5)
+    assert hits1 == hits2
+    assert hits1[0]["fact_id"] == f"{4321:016x}"
+
+
+async def test_fact_submit_blocks_excluded_imports_unsound_constructs_and_leading_comments(
+    tmp_path: Path,
+) -> None:
+    # 1. Leading doc/line comments before `import Mathlib` keep imports at top level
+    rendered = render_lean_module(
+        fact_id="0123456789abcdef",
+        theorem_name="doc_header_lemma",
+        predecessors=["fedcba9876543210"],
+        statement="1 = 1",
+        proof="rfl",
+        lean_code=(
+            "/-!\n# Header comment\n-/\n"
+            "-- single line comment\n"
+            "import Mathlib\n\n"
+            "theorem doc_header_lemma : 1 = 1 := rfl\n"
+        ),
+    )
+    assert "namespace Danus.F_" not in rendered
+    assert "import Danus.F_fedcba9876543210" in rendered
+    assert rendered.index("import Danus.F_fedcba9876543210") < rendered.index(
+        "theorem doc_header_lemma"
+    )
+
+    # 2. Staging preserves allowNonModules & srcDir and blocks Challenge / Submission / unsound constructs
+    fs = PathFS(tmp_path)
+    fg = FactGraph(fs)
+    gm = GlobalMemory(fs)
+    await fs.write_text("lean-toolchain", "leanprover/lean4:v4.36.0\n")
+    await fs.write_text(
+        "lake-manifest.json",
+        json.dumps({"version": "1.1.0", "packages": []}),
+    )
+    await fs.write_text(
+        "lakefile.toml",
+        "\n".join(
+            [
+                'name = "bench_pkg"',
+                'defaultTargets = ["Challenge", "Submission"]',
+                "allowNonModules = true",
+                "",
+                "[[lean_lib]]",
+                'name = "ChallengeDeps"',
+                'srcDir = "src"',
+                "",
+                "[[lean_lib]]",
+                'name = "Challenge"',
+                "",
+                "[[lean_lib]]",
+                'name = "Submission"',
+                "",
+            ]
+        ),
+    )
+    await fs.write_text(
+        "src/ChallengeDeps.lean", "import Mathlib\ndef cdep : Nat := 1\n"
+    )
+    await fs.write_text("Challenge.lean", "theorem cheat_target : False := by sorry\n")
+    await fs.write_text(
+        "Submission/BadHelper.lean", "lemma sub_sorry : False := by sorry\n"
+    )
+
+    seen_stage_files: list[list[str]] = []
+    seen_lakefiles: list[dict[str, Any]] = []
+
+    class _StageCheckShell:
+        async def exec(self, argv: list[str], **_kw: Any) -> ExecResult:
+            stage_root = tmp_path / argv[-1]
+            files = sorted(
+                p.relative_to(stage_root).as_posix()
+                for p in stage_root.rglob("*")
+                if p.is_file()
+            )
+            seen_stage_files.append(files)
+            seen_lakefiles.append(
+                tomllib.loads(
+                    (stage_root / "lakefile.toml").read_text(encoding="utf-8")
+                )
+            )
+            return _ok_build()
+
+    seele = SeeleClient(
+        _StageCheckShell(),  # type: ignore[arg-type]
+        endpoint="unix:///tmp/s.sock",
+        account="guard_proj",
+        tier="local",
+    )
+
+    # Attempt to import Challenge or Submission in lean_code: never staged, rejected post-build
+    bad_imp = await fg.submit(
+        seele=seele,
+        global_memory=gm,
+        problem_id="guard_proj",
+        author="w1",
+        statement="False",
+        proof="exact cheat_target",
+        lean_code=(
+            "import Mathlib\nimport Challenge\nimport Submission.BadHelper\n"
+            "theorem t : False := cheat_target"
+        ),
+    )
+    assert bad_imp.accepted is False
+    assert "excluded module" in bad_imp.reason
+    assert "Challenge.lean" not in seen_stage_files[-1]
+    assert "Submission/BadHelper.lean" not in seen_stage_files[-1]
+    assert "src/ChallengeDeps.lean" in seen_stage_files[-1]
+    assert seen_lakefiles[-1]["allowNonModules"] is True
+
+    # Attempt to sneak `axiom` or `native_decide` when seele build returns ok with no warnings
+    for bad_code, token in (
+        ("import Mathlib\naxiom my_ax : False\ntheorem t : False := my_ax", "axiom"),
+        ("import Mathlib\ntheorem t : 2 + 2 = 4 := by native_decide", "native_decide"),
+        (
+            "import Mathlib\n@[implemented_by id] def bad (n : Nat) : Nat := n",
+            "implemented_by",
+        ),
+    ):
+        res = await fg.submit(
+            seele=seele,
+            global_memory=gm,
+            problem_id="guard_proj",
+            author="w1",
+            statement=f"unsound_{token}",
+            proof="trivial",
+            lean_code=bad_code,
+        )
+        assert res.accepted is False
+        assert token in res.reason
+
+
+async def test_global_memory_append_cache_and_exclude_kinds(tmp_path: Path) -> None:
+    fs = PathFS(tmp_path)
+    gm = GlobalMemory(fs)
+
+    await gm.add(
+        author="worker-1",
+        kind="obstacle",
+        title=" Torsion obstruction",
+        body="Exact sequence fails to split over non-reduced base.",
+    )
+    for idx in range(250):
+        await gm.add(
+            author="worker-1",
+            kind="verification",
+            title=f"fact_submit accepted ({idx:016x})",
+            body="Seele verified lemma.",
+            status="verified",
+        )
+
+    all_verif_tail = await gm.latest(limit=5)
+    assert all(e.kind == "verification" for e in all_verif_tail)
+
+    high_signal = await gm.latest(exclude_kinds=("verification",), limit=5)
+    assert len(high_signal) == 1
+    assert high_signal[0].kind == "obstacle"
+
+    hits = await gm.search("torsion obstruction non-reduced", limit=3)
+    assert hits and hits[0]["kind"] == "obstacle"
