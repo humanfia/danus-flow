@@ -23,8 +23,24 @@ from _workflows.authoring import (
 from _workflows.research import _format_facts_brief, _next_worker_round
 from _workflows.tools import main_tool_names, worker_tool_names
 
+pytestmark = pytest.mark.usefixtures("fake_native")
+
 if TYPE_CHECKING:
     from pathlib import Path
+
+
+def _stock_ok(argv: list[str]) -> ExecResult:
+    opts = json.loads(argv[-2])
+    assert opts["check_nanoda"] is True
+    results = {
+        mod: {
+            "status": "native_pass",
+            "stock_verified": True,
+            "nanoda_check": {"verdict": "pass"},
+        }
+        for mod in opts["stock_compat_modules"]
+    }
+    return ExecResult(0, json.dumps({"status": "ok", "scheme_c_results": results}), "")
 
 
 def _mock_seele_env(*, seed_files: dict[str, str] | None = None) -> FakeEnvDriver:
@@ -34,6 +50,8 @@ def _mock_seele_env(*, seed_files: dict[str, str] | None = None) -> FakeEnvDrive
         argv = cmd.split() if isinstance(cmd, str) else list(cmd)
         if argv == ["pwd"]:
             return ExecResult(returncode=0, stdout="/work\n", stderr="")
+        if "seele-stock-build" in argv:
+            return _stock_ok(argv)
         if "seele" in argv and "build" in argv:
             target = argv[-1]
             payload = {
@@ -579,7 +597,7 @@ async def test_isolated_human_summary_and_write_paper_subflows() -> None:
 
 
 async def test_mcp_tools_across_run_coroutine_threadsafe_background_threads() -> None:
-    """Regression test for live danus_ds bug: Toolbox calls tools via run_coroutine_threadsafe."""
+    """Regression test for live danus_sample bug: Toolbox calls tools via run_coroutine_threadsafe."""
     import asyncio
     import threading
 
@@ -607,6 +625,8 @@ async def test_mcp_tools_across_run_coroutine_threadsafe_background_threads() ->
 
     class _LoopShellAdapter:
         async def exec(self, argv: list[str], **_kw: Any) -> ExecResult:
+            if "seele-stock-build" in argv:
+                return _stock_ok(argv)
             if "seele" in argv and "build" in argv:
                 target = argv[-1]
                 return ExecResult(
@@ -665,12 +685,12 @@ async def test_mcp_tools_across_run_coroutine_threadsafe_background_threads() ->
     seele = SeeleClient(
         _LoopShellAdapter(),  # type: ignore[arg-type]
         endpoint="tcp://127.0.0.1:29500",
-        account="danus_ds",
+        account="danus_sample",
         tier="existing",
-        exclude_same_problem="direct_summand",
+        exclude_same_problem="sample_task",
     )
     runtime_ctx = DanusRuntimeContext(
-        problem_id="danus_ds",
+        problem_id="danus_sample",
         fact_graph=fact_graph,
         global_memory=global_memory,
         seele=seele,
@@ -817,22 +837,26 @@ async def test_online_websearch_deny_paths_and_anti_copy_guard_in_research_flow(
     ):
         assert role_cls._permission.network is True
 
-    narrowed_worker = WorkerAgent.with_deny_paths("/opt/sibling_ds", "./Challenge.lean")
+    narrowed_worker = WorkerAgent.with_deny_paths(
+        "/opt/sibling_sample", "./Challenge.lean"
+    )
     w_perm = narrowed_worker._permission
     assert w_perm.network is True
-    assert w_perm.access("/opt/sibling_ds") == Access.NONE
+    assert w_perm.access("/opt/sibling_sample") == Access.NONE
     assert w_perm.access(".") == Access.WRITE
     assert w_perm.access("./Challenge.lean") == Access.NONE
     assert Permission(preset="workspace-write", network=True).covers(w_perm)
 
-    ro_perm = MainAgent.permission_for(deny_paths=("/opt/sibling_ds",))
+    ro_perm = MainAgent.permission_for(deny_paths=("/opt/sibling_sample",))
     assert ro_perm.network is True
-    assert ro_perm.access("/opt/sibling_ds") == Access.NONE
+    assert ro_perm.access("/opt/sibling_sample") == Access.NONE
     assert ro_perm.access(".") == Access.READ
     assert Permission(preset="read-only", network=True).covers(ro_perm)
 
     def _filtered_seele_cmd(cmd: Any, _env: Any) -> ExecResult:
         argv = cmd.split() if isinstance(cmd, str) else list(cmd)
+        if "seele-stock-build" in argv:
+            return _stock_ok(argv)
         if "seele" in argv and "build" in argv:
             target = argv[-1]
             return ExecResult(
@@ -853,10 +877,10 @@ async def test_online_websearch_deny_paths_and_anti_copy_guard_in_research_flow(
                     {
                         "results": [
                             {
-                                "name": "DirectSummand.cheat",
-                                "module": "DirectSummand.Solution",
+                                "name": "SampleTask.cheat",
+                                "module": "SampleTask.Solution",
                                 "source": "library",
-                                "signature": "theorem direct_summand : True",
+                                "signature": "theorem sample_task : True",
                                 "score": 9.9,
                             },
                             {
@@ -877,14 +901,14 @@ async def test_online_websearch_deny_paths_and_anti_copy_guard_in_research_flow(
         assert "ANTI_SAME_PROBLEM_LEAN_GUARD:" in prompt
         assert "do NOT create uncoordinated scratch `.lean` files" in prompt
         raw_hits = json.loads(
-            await session.use("seele_search", {"query": "direct_summand", "limit": 5})
+            await session.use("seele_search", {"query": "sample_task", "limit": 5})
         )
         assert [h["name"] for h in raw_hits] == ["IsRegularRing.ok"]
         await session.use(
             "fact_submit",
             {
                 "author": "worker-1",
-                "theorem_name": "ds_target",
+                "theorem_name": "sample_target",
                 "statement": "True",
                 "proof": "trivial",
                 "is_target": True,
@@ -894,7 +918,7 @@ async def test_online_websearch_deny_paths_and_anti_copy_guard_in_research_flow(
 
     res = await run_fake(
         danus_flow.research,
-        "Prove Direct Summand.",
+        "Prove Sample Task.",
         agents={
             "main": FakeAgentDriver(reply="Plan.", capabilities=(FakeToolAgentMixin,)),
             "worker": FakeAgentDriver(
@@ -903,13 +927,13 @@ async def test_online_websearch_deny_paths_and_anti_copy_guard_in_research_flow(
         },
         local=FakeEnvDriver(run=_filtered_seele_cmd),
         params={
-            "project_id": "ds_clean",
+            "project_id": "sample_clean",
             "max_rounds": 1,
             "worker_count": 1,
             "seele_endpoint": "tcp://127.0.0.1:29500",
             "outworlder_interval": 0,
-            "exclude_same_problem": "direct_summand",
-            "deny_paths": "/opt/sibling_ds, ./Challenge.lean",
+            "exclude_same_problem": "sample_task",
+            "deny_paths": "/opt/sibling_sample, ./Challenge.lean",
         },
     )
     assert res["status"] == "solved"
@@ -969,8 +993,8 @@ async def test_fact_submit_and_is_target_reject_scheme_c_failures_and_repair_in_
                     "",
                 )
 
-        # 2. Target/lean_build where Submission/F_a60d65126c1b85e7.lean still has `whnf_fragile`
-        helper_src = staged_files.get("Submission/F_a60d65126c1b85e7.lean", "")
+        # 2. Target/lean_build where Submission/F_0123456789abcdef.lean still has `whnf_fragile`
+        helper_src = staged_files.get("Submission/F_0123456789abcdef.lean", "")
         if "whnf_fragile" in helper_src:
             return ExecResult(
                 0,
@@ -981,11 +1005,11 @@ async def test_fact_submit_and_is_target_reject_scheme_c_failures_and_repair_in_
                             {"name": m, "state": "built", "messages": []} for m in mods
                         ],
                         "scheme_c_results": {
-                            "Submission.F_a60d65126c1b85e7": {
+                            "Submission.F_0123456789abcdef": {
                                 "status": "timeout",
                                 "stock_verified": False,
                                 "diagnostics": [
-                                    f"{stage_dir}/Submission/F_a60d65126c1b85e7.lean:112:4: error: "
+                                    f"{stage_dir}/Submission/F_0123456789abcdef.lean:112:4: error: "
                                     "(deterministic) timeout at `whnf`, maximum number of "
                                     "heartbeats (200000) has been reached"
                                 ],
@@ -1021,23 +1045,23 @@ async def test_fact_submit_and_is_target_reject_scheme_c_failures_and_repair_in_
 
     ws_driver = FakeEnvDriver(
         files={
-            "lean-toolchain": b"leanprover/lean4:v4.28.0\n",
+            "lean-toolchain": b"leanprover/lean4:v4.36.0\n",
             "lake-manifest.json": b'{"version": "1.1.0", "packages": []}\n',
             "lakefile.toml": (
-                b'name = "wj_bench"\n'
+                b'name = "demo_bench"\n'
                 b'defaultTargets = ["Challenge", "Solution", "Submission"]\n\n'
                 b'[[lean_lib]]\nname = "Challenge"\n\n'
                 b'[[lean_lib]]\nname = "Submission"\n\n'
                 b'[[lean_lib]]\nname = "Solution"\n'
             ),
-            "Challenge.lean": b"theorem wj_challenge : True := by sorry\n",
-            "Submission/F_a60d65126c1b85e7.lean": (
+            "Challenge.lean": b"theorem demo_challenge : True := by sorry\n",
+            "Submission/F_0123456789abcdef.lean": (
                 b"import Mathlib\n"
                 b"-- whnf_fragile proof accepted only by non-stock PaperLean\n"
                 b"theorem helper_step : True := trivial\n"
             ),
             "Submission.lean": (
-                b"import Submission.F_a60d65126c1b85e7\n"
+                b"import Submission.F_0123456789abcdef\n"
                 b"theorem main_submission : True := helper_step\n"
             ),
             "Solution.lean": (
@@ -1073,13 +1097,13 @@ async def test_fact_submit_and_is_target_reject_scheme_c_failures_and_repair_in_
         observed_rejections.append(bad_fact)
 
         # Attempt 2: Fact itself is clean, but `is_target=True` triggers Submission+Solution
-        # Stock Lean check, catching `whnf maxHeartbeats` in Submission/F_a60d65126c1b85e7.lean!
+        # Stock Lean check, catching `whnf maxHeartbeats` in Submission/F_0123456789abcdef.lean!
         bad_target = json.loads(
             await session.use(
                 "fact_submit",
                 {
                     "author": "worker-1",
-                    "theorem_name": "wj_main",
+                    "theorem_name": "demo_main",
                     "statement": "True",
                     "proof": "trivial",
                     "is_target": True,
@@ -1089,7 +1113,7 @@ async def test_fact_submit_and_is_target_reject_scheme_c_failures_and_repair_in_
         assert bad_target["accepted"] is False
         assert "whnf" in bad_target["reason"]
         assert "maximum number of heartbeats" in bad_target["reason"]
-        assert "Submission/F_a60d65126c1b85e7.lean:112:4" in bad_target["reason"]
+        assert "Submission/F_0123456789abcdef.lean:112:4" in bad_target["reason"]
         observed_rejections.append(bad_target)
 
         # Also verify `lean_build` surfaces the exact same Stock Lean failure before repair
@@ -1099,9 +1123,9 @@ async def test_fact_submit_and_is_target_reject_scheme_c_failures_and_repair_in_
         assert lb_before["ok"] is False
         assert "whnf" in lb_before["reason"]
 
-        # Worker repairs Submission/F_a60d65126c1b85e7.lean in-loop and re-checks via `lean_build`
+        # Worker repairs Submission/F_0123456789abcdef.lean in-loop and re-checks via `lean_build`
         await live_env_ref[0].write(
-            "Submission/F_a60d65126c1b85e7.lean",
+            "Submission/F_0123456789abcdef.lean",
             b"import Mathlib\ntheorem helper_step : True := trivial\n",
         )
         lb_after = json.loads(
@@ -1117,7 +1141,7 @@ async def test_fact_submit_and_is_target_reject_scheme_c_failures_and_repair_in_
                 "fact_submit",
                 {
                     "author": "worker-1",
-                    "theorem_name": "wj_main",
+                    "theorem_name": "demo_main",
                     "statement": "True",
                     "proof": "trivial",
                     "is_target": True,
@@ -1140,7 +1164,7 @@ async def test_fact_submit_and_is_target_reject_scheme_c_failures_and_repair_in_
         },
         local=ws_driver,
         params={
-            "project_id": "wj_schemec",
+            "project_id": "demo_schemec",
             "max_rounds": 1,
             "worker_count": 1,
             "seele_endpoint": "tcp://127.0.0.1:29500",
@@ -1154,9 +1178,7 @@ async def test_fact_submit_and_is_target_reject_scheme_c_failures_and_repair_in_
     assert any(o.get("check_nanoda") is True for o in seen_rpc_opts)
 
 
-async def test_adapted_pass_writes_back_stock_compatible_source_and_guards_unsound_tokens() -> (
-    None
-):
+async def test_adapted_pass_cannot_rewrite_fact_or_target_sources() -> None:
     """`adapted_pass` persists Stock-clean source into `Danus/F_<id>.lean` and `Submission/`."""
     import base64
     import hashlib
@@ -1172,6 +1194,8 @@ async def test_adapted_pass_writes_back_stock_compatible_source_and_guards_unsou
         }
 
     adapt_env_ref: list[FakeEnvDriver] = []
+    offers = {}
+    originals = {}
 
     def _adapted_cmd(cmd: Any, env: Any) -> ExecResult:
         adapt_env_ref[:] = [env]
@@ -1202,6 +1226,8 @@ async def test_adapted_pass_writes_back_stock_compatible_source_and_guards_unsou
                     + src.replace("import Mathlib\n", "", 1)
                 )
                 sc_results[mod] = _b64_entry(repaired)
+                offers[mod] = repaired
+                originals[mod] = src
             else:
                 sc_results[mod] = {
                     "status": "native_pass",
@@ -1225,7 +1251,7 @@ async def test_adapted_pass_writes_back_stock_compatible_source_and_guards_unsou
 
     ws_driver = FakeEnvDriver(
         files={
-            "lean-toolchain": b"leanprover/lean4:v4.28.0\n",
+            "lean-toolchain": b"leanprover/lean4:v4.36.0\n",
             "lake-manifest.json": b'{"version": "1.1.0", "packages": []}\n',
             "lakefile.toml": (
                 b'name = "adapt_bench"\n'
@@ -1239,9 +1265,7 @@ async def test_adapted_pass_writes_back_stock_compatible_source_and_guards_unsou
         run=_adapted_cmd,
     )
 
-    accepted_fact_id_holder: list[str] = []
-
-    persisted_sources: dict[str, str] = {}
+    proposed_sources: dict[str, str] = {}
 
     async def _worker_turn(_prompt: str, *, session: Any, **_: Any) -> str:
         # 1. Unsound `adapted_pass` payload must be rejected and never written to disk
@@ -1264,7 +1288,7 @@ async def test_adapted_pass_writes_back_stock_compatible_source_and_guards_unsou
         assert unsound_res["accepted"] is False
         assert "forbidden construct" in unsound_res["reason"]
 
-        # 2. Clean `adapted_pass` on `fact_submit` writes Stock-compatible source to Danus/F_<id>.lean
+        # 2. Even a token-clean substitute cannot be written into the graph.
         ok_fact = json.loads(
             await session.use(
                 "fact_submit",
@@ -1281,13 +1305,17 @@ async def test_adapted_pass_writes_back_stock_compatible_source_and_guards_unsou
                 },
             )
         )
-        assert ok_fact["accepted"] is True
-        assert ok_fact.get("stock_adapted") is True
+        assert ok_fact["accepted"] is False
+        assert "changed" in ok_fact["reason"]
         fid = ok_fact["fact_id"]
-        accepted_fact_id_holder.append(fid)
-
-        # Wire Submission.lean importing `Submission.F_<fid>` + helper needing adaptation
         live = adapt_env_ref[0]
+        assert f"Danus/F_{fid}.lean" not in live.files
+        proposed_sources["danus"] = offers[f"Danus.F_{fid}"]
+
+        # 3. Existing exports must also stay untouched on a target rejection.
+        await live.write(
+            f"Submission/F_{fid}.lean", originals[f"Danus.F_{fid}"].encode()
+        )
         await live.write(
             "Submission/F_helper01.lean",
             (
@@ -1315,18 +1343,19 @@ async def test_adapted_pass_writes_back_stock_compatible_source_and_guards_unsou
                 {
                     "author": "worker-1",
                     "theorem_name": "target_done",
-                    "predecessors": [fid],
                     "statement": "True",
                     "proof": "trivial",
                     "is_target": True,
                 },
             )
         )
-        assert fin["accepted"] is True
-        persisted_sources["danus"] = live.text(f"Danus/F_{fid}.lean")
-        persisted_sources["sub_fid"] = live.text(f"Submission/F_{fid}.lean")
-        persisted_sources["sub_helper"] = live.text("Submission/F_helper01.lean")
-        return "Adapted sources persisted cleanly."
+        assert fin["accepted"] is False
+        assert "changed source" in fin["reason"]
+        proposed_sources["sub_fid"] = offers[f"Submission.F_{fid}"]
+        proposed_sources["sub_helper"] = offers["Submission.F_helper01"]
+        assert live.text(f"Submission/F_{fid}.lean") == originals[f"Danus.F_{fid}"]
+        assert live.text("Submission/F_helper01.lean") != proposed_sources["sub_helper"]
+        return "Rejected source substitutions."
 
     res = await run_fake(
         danus_flow.research,
@@ -1347,8 +1376,9 @@ async def test_adapted_pass_writes_back_stock_compatible_source_and_guards_unsou
             "stock_compat": "scheme_c_v3",
         },
     )
-    assert res["status"] == "solved"
-    assert accepted_fact_id_holder
+    assert res["status"] == "max_rounds_reached"
+    assert not res["target_fact_ids"]
+    persisted_sources = proposed_sources  # adversarial RPC payloads only
     assert (
         "set_option synthInstance.maxHeartbeats 80000 in" in persisted_sources["danus"]
     )
@@ -1435,6 +1465,7 @@ async def test_challenge_template_sorry_excluded_from_scheme_c_target_and_soluti
                             "status": "native_pass",
                             "stock_verified": True,
                             "source_modified": False,
+                            "nanoda_check": {"verdict": "pass"},
                         }
                         for m in mods
                     },
@@ -1445,7 +1476,7 @@ async def test_challenge_template_sorry_excluded_from_scheme_c_target_and_soluti
 
     ws_driver = FakeEnvDriver(
         files={
-            "lean-toolchain": b"leanprover/lean4:v4.28.0\n",
+            "lean-toolchain": b"leanprover/lean4:v4.36.0\n",
             "lake-manifest.json": b'{"version": "1.1.0", "packages": []}\n',
             "lakefile.toml": (
                 b'name = "bench_root"\n'

@@ -76,7 +76,7 @@ class PathFS:
         target = self._root / clean
         if not target.is_file():
             return None
-        return target.read_text(encoding="utf-8")
+        return target.read_bytes().decode("utf-8")
 
     async def write_text(self, rel_path: str, content: str) -> None:
         clean = rel_path.strip().lstrip("/")
@@ -84,7 +84,7 @@ class PathFS:
             raise ValueError(f"refusing to write empty relative path: {rel_path!r}")
         target = self._root / clean
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
+        target.write_bytes(content.encode("utf-8"))
 
     async def delete(self, rel_path: str) -> None:
         clean = rel_path.strip().lstrip("/")

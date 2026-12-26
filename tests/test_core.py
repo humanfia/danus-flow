@@ -33,6 +33,20 @@ class _StubShell:
     ) -> ExecResult:
         self.calls.append(list(argv))
         if not self.responses:
+            if "seele-stock-build" in argv:
+                opts = json.loads(argv[-2])
+                assert opts["check_nanoda"]
+                results = {
+                    mod: {
+                        "status": "native_pass",
+                        "stock_verified": True,
+                        "nanoda_check": {"verdict": "pass"},
+                    }
+                    for mod in opts["stock_compat_modules"]
+                }
+                return ExecResult(
+                    0, json.dumps({"status": "ok", "scheme_c_results": results}), ""
+                )
             return ExecResult(
                 returncode=0, stdout='{"status": "ok", "modules": []}', stderr=""
             )
@@ -207,6 +221,7 @@ async def test_fact_submit_gate_prechecks_accept_reject_and_infra_retry(
     assert len(verif_entries) == 4
 
 
+@pytest.mark.usefixtures("fake_native")
 async def test_cascade_revocation_and_predecessor_blocking(tmp_path: Path) -> None:
     fs = PathFS(tmp_path)
     fg = FactGraph(fs)
@@ -326,7 +341,7 @@ async def test_fact_submit_directory_staging_with_lakefile_and_challengedeps(
         "lakefile.toml",
         "\n".join(
             [
-                'name = "direct_summand"',
+                'name = "sample_task"',
                 'defaultTargets = ["Challenge", "Solution", "Submission"]',
                 "",
                 "[leanOptions]",
@@ -348,7 +363,7 @@ async def test_fact_submit_directory_staging_with_lakefile_and_challengedeps(
     )
     await fs.write_text(
         "ChallengeDeps.lean",
-        "import Mathlib\n\ndef ds_helper : Nat := 42\n",
+        "import Mathlib\n\ndef sample_helper : Nat := 42\n",
     )
     await fs.write_text(
         "Challenge.lean",
@@ -392,14 +407,14 @@ async def test_fact_submit_directory_staging_with_lakefile_and_challengedeps(
     seele = SeeleClient(
         _InspectingShell(),
         endpoint="unix:///tmp/s.sock",
-        account="ds",
+        account="sample",
         tier="local",
     )
 
     f1 = await fg.submit(
         seele=seele,
         global_memory=gm,
-        problem_id="ds",
+        problem_id="sample",
         author="w1",
         theorem_name="step_one",
         statement="1 + 1 = 2",
@@ -410,13 +425,13 @@ async def test_fact_submit_directory_staging_with_lakefile_and_challengedeps(
     f2 = await fg.submit(
         seele=seele,
         global_memory=gm,
-        problem_id="ds",
+        problem_id="sample",
         author="w2",
         theorem_name="step_two",
-        statement="ds_helper = 42",
+        statement="sample_helper = 42",
         proof="rfl",
         predecessors=[f1.fact_id],
-        lean_code="import Mathlib\nimport ChallengeDeps\n\ntheorem step_two : ds_helper = 42 := rfl",
+        lean_code="import Mathlib\nimport ChallengeDeps\n\ntheorem step_two : sample_helper = 42 := rfl",
     )
     assert f2.accepted is True
 
@@ -711,3 +726,21 @@ async def test_global_memory_append_cache_and_exclude_kinds(tmp_path: Path) -> N
 
     hits = await gm.search("torsion obstruction non-reduced", limit=3)
     assert hits and hits[0]["kind"] == "obstacle"
+
+
+def test_staged_danus_preserves_package_and_library_limits():
+    from _core.factgraph import _render_staged_lakefile
+
+    package = {"maxHeartbeats": 12345, "synthInstance.maxHeartbeats": 4567}
+    library = {
+        "name": "Danus",
+        "leanOptions": {"maxHeartbeats": 9876, "synthInstance.maxHeartbeats": 1234},
+        "moreLeanArgs": ["-DautoImplicit=false"],
+        "weakLeanArgs": ["-Dpp.universes=true"],
+    }
+    staged = _render_staged_lakefile(
+        {"leanOptions": package, "lean_lib": [library]}, {"Danus"}, set()
+    )
+    parsed = tomllib.loads(staged)
+    assert parsed["leanOptions"] == package
+    assert parsed["lean_lib"] == [{**library, "globs": ["Danus.+"]}]

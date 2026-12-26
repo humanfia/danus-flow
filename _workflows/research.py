@@ -229,7 +229,7 @@ async def _run_one_worker(
             f"- Submit kernel-verified Lean 4 lemmas or the target theorem via `fact_submit` "
             f"(pass `author={worker_id!r}`, zero `sorry`, standard axioms only, Stock Lean `scheme_c_v3` clean; "
             "set `is_target=true` iff proving the full target and `Submission.lean` / `Solution.lean` are 0-sorry).\n"
-            "- Use `lean_build` to verify `Submission.lean` + `Solution.lean` under Stock Lean (`scheme_c_v3`) without `Challenge.lean`.\n"
+            "- Use `lean_build` to verify `Submission.lean` + `Solution.lean` with native Stock Lean 4.36.0 without `Challenge.lean`.\n"
             "- Coordinate strictly through `FactGraph` (`Danus/F_<fact_id>.lean` via `fact_submit`) "
             "and `GlobalMemory` (`gm_add` with `author="
             f"{worker_id!r}`); do NOT create uncoordinated scratch `.lean` files across `Submission/`.\n"
@@ -298,7 +298,7 @@ async def run_research(
         state["project_id"] = resolved_project_id
 
     fs = EnvFS(workspace)
-    fact_graph = FactGraph(fs)
+    fact_graph = FactGraph(fs, native_shell=workspace)
     global_memory = GlobalMemory(fs)
 
     # Persist problem statement in workspace for downstream sub-flows
@@ -313,16 +313,16 @@ async def run_research(
         else await _next_worker_round(fs, worker_count)
     )
     task = _clip(task, 52_000)
-    if state is not None and state.get("completed"):
-        targets = await fact_graph.target_facts()
-        active = await fact_graph.active_facts()
+    resumed_complete = bool(state is not None and state.get("completed"))
+    if resumed_complete and not await fact_graph.target_facts():
+        state["target_fact_ids"] = []
         return {
-            "status": "solved" if targets else "completed",
+            "status": "completed",
             "project_id": resolved_project_id,
             "rounds_completed": start_round,
             "seele_tier": str(state.get("seele_tier", "existing")),
-            "active_fact_count": len(active),
-            "target_fact_ids": [f.fact_id for f in targets],
+            "active_fact_count": len(await fact_graph.active_facts()),
+            "target_fact_ids": [],
             "resumed_complete": True,
         }
 
@@ -344,6 +344,36 @@ async def run_research(
         if state is not None:
             state["seele_tier"] = seele_client.tier
             state["stock_compat"] = seele_client.effective_stock_compat
+
+        async def verified_targets() -> list[Fact]:
+            targets = await fact_graph.target_facts()
+            if not targets:
+                return []
+            gate = await fact_graph.verify_workspace_target(
+                seele=seele_client,
+                global_memory=global_memory,
+                author="main",
+                check_nanoda=True,
+            )
+            if not gate["ok"] or gate.get("native_verified") is not True:
+                return []
+            return targets
+
+        # A completed journal is not a certificate for the current workspace.
+        if resumed_complete:
+            targets = await verified_targets()
+            if state is not None:
+                state["completed"] = bool(targets)
+                state["target_fact_ids"] = [f.fact_id for f in targets]
+            return {
+                "status": "solved" if targets else "verification_failed",
+                "project_id": resolved_project_id,
+                "rounds_completed": start_round,
+                "seele_tier": seele_client.tier,
+                "active_fact_count": len(await fact_graph.active_facts()),
+                "target_fact_ids": [f.fact_id for f in targets],
+                "resumed_complete": True,
+            }
 
         runtime_ctx = DanusRuntimeContext(
             problem_id=resolved_project_id,
@@ -429,22 +459,8 @@ async def run_research(
                         )
 
                 # 3. Check target theorem closure before launching another worker wave
-                targets = await fact_graph.target_facts()
-                if targets:
-                    root_gate = await fact_graph.verify_workspace_target(
-                        seele=seele_client,
-                        global_memory=global_memory,
-                        author="main",
-                        check_nanoda=True,
-                    )
-                    if root_gate["ok"]:
-                        rounds_done = round_index
-                        if state is not None:
-                            state["round"] = rounds_done
-                            state["completed"] = True
-                            state["target_fact_ids"] = [f.fact_id for f in targets]
-                        break
-                    targets = await fact_graph.target_facts()
+                if await verified_targets():
+                    break
 
                 # 4. Optional Outworlder progress update & non-blocking steering
                 if (
@@ -502,36 +518,13 @@ async def run_research(
                         )
 
                 rounds_done = round_index + 1
-                targets = await fact_graph.target_facts()
-                if targets:
-                    root_gate = await fact_graph.verify_workspace_target(
-                        seele=seele_client,
-                        global_memory=global_memory,
-                        author="main",
-                        check_nanoda=True,
-                    )
-                    if not root_gate["ok"]:
-                        targets = await fact_graph.target_facts()
                 if state is not None:
                     state["round"] = rounds_done
-                    state["target_fact_ids"] = [f.fact_id for f in targets]
-                    if targets:
-                        state["completed"] = True
-
-                if targets:
+                if await verified_targets():
                     break
 
+            targets_final = await verified_targets()
             active_final = await fact_graph.active_facts()
-            targets_final = await fact_graph.target_facts()
-            if targets_final:
-                final_gate = await fact_graph.verify_workspace_target(
-                    seele=seele_client,
-                    global_memory=global_memory,
-                    author="main",
-                    check_nanoda=True,
-                )
-                if not final_gate["ok"]:
-                    targets_final = await fact_graph.target_facts()
             if state is not None:
                 state["completed"] = bool(targets_final) or rounds_done >= max_rounds
                 state["target_fact_ids"] = [f.fact_id for f in targets_final]

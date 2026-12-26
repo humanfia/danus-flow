@@ -1,4 +1,4 @@
-"""Content-addressed Lean 4 Fact-Graph DAG with Seele as sole kernel-sound write gate."""
+"""Content-addressed Lean 4 Fact-Graph DAG with Seele and native Stock Lean target checks."""
 
 from __future__ import annotations
 
@@ -12,13 +12,19 @@ import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from hmz.flows import EnvError
+
 from _core.bm25 import BM25Index, count_terms, tokenize
 from _core.fs import AsyncFS
 from _core.memory import GlobalMemory
+from _core.projection import imports, project_fact, project_submission
+from _seele.native import TOOLCHAIN, NativeTarget, solution_target, verify_native
 from _seele.runtime import SeeleBuildResult, SeeleClient
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+
+    from hmz.flows import ShellEnvMixin
 
 EXTERNAL_REF_KEYS: tuple[str, ...] = (
     "key",
@@ -33,10 +39,6 @@ EXTERNAL_REF_KEYS: tuple[str, ...] = (
 
 _LEAN_IDENT_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_']*)\b")
 _GLOSSARY_SYMBOL_RE = re.compile(r"`([A-Za-z_][A-Za-z0-9_']*)`")
-_IMPORT_LINE_RE = re.compile(
-    r"^\s*import\s+(?:public\s+|meta\s+|private\s+)?(?:all\s+)?([A-Za-z_][A-Za-z0-9_'.]*)",
-    re.MULTILINE,
-)
 _TOML_BARE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _UNSOUND_TOKEN_RE = re.compile(r"\b(?:sorry|admit)\b")
 _UNSOUND_CONSTRUCT_RE = re.compile(
@@ -79,7 +81,6 @@ _EXCLUDED_TARGET_LIBS: frozenset[str] = frozenset(
         "WorkspaceTest",
     }
 )
-_DANUS_FACT_MOD_RE = re.compile(r"\bDanus\.(F_[0-9a-f]{8,64})\b")
 _DEFAULT_LEAN_BUILTINS: frozenset[str] = frozenset(
     {
         "theorem",
@@ -235,12 +236,8 @@ def _find_excluded_imports(
     excluded_roots: frozenset[str] = _EXCLUDED_WORKSPACE_LIBS,
 ) -> list[str]:
     """Return imports targeting excluded deliverable/challenge libraries."""
-    cleaned = _strip_lean_comments_and_strings(source)
     bad: list[str] = []
-    for match in _IMPORT_LINE_RE.finditer(cleaned):
-        mod = match.group(1).strip(".")
-        if not mod:
-            continue
+    for mod in imports(source):
         root = mod.split(".", 1)[0]
         if root in excluded_roots and mod not in bad:
             bad.append(mod)
@@ -254,23 +251,14 @@ def _extract_local_imports(
     excluded_roots: frozenset[str] = _EXCLUDED_WORKSPACE_LIBS,
 ) -> list[str]:
     """Extract workspace-local ``import <Mod>`` targets from a Lean source file."""
-    cleaned = _strip_lean_comments_and_strings(source)
     found: list[str] = []
-    for match in _IMPORT_LINE_RE.finditer(cleaned):
-        mod = match.group(1).strip(".")
-        if not mod:
-            continue
+    for mod in imports(source):
         root = mod.split(".", 1)[0]
         if root in external_roots or root in excluded_roots:
             continue
         if mod not in found:
             found.append(mod)
     return found
-
-
-def _danus_to_submission_source(source: str) -> str:
-    """Rewrite ``Danus.F_<id>`` module/namespace references to ``Submission.F_<id>``."""
-    return _DANUS_FACT_MOD_RE.sub(r"Submission.\1", source)
 
 
 def _toml_key(key: str) -> str:
@@ -405,6 +393,12 @@ def _render_staged_lakefile(
         if pkg_src_dir:
             up = "/".join(".." for _ in pkg_src_dir.split("/"))
             danus_lib_lines.append(f"srcDir = {_toml_val(up)}")
+        # Preserve declarative limits even when synthesizing the standalone
+        # library layout for generated fact modules.
+        danus = declared_libs.get("Danus", {})
+        for key in ("leanOptions", "moreLeanArgs", "weakLeanArgs"):
+            if key in danus:
+                danus_lib_lines.append(f"{key} = {_toml_val(danus[key])}")
         danus_lib_lines.extend(['globs = ["Danus.+"]', ""])
         lines.extend(danus_lib_lines)
     else:
@@ -686,8 +680,11 @@ class FactGraph:
     GLOSSARY_PATH = "fact_graph/glossary.json"
     REVOCATION_LOG_PATH = "fact_graph/revocation_log.jsonl"
 
-    def __init__(self, fs: AsyncFS) -> None:
+    def __init__(
+        self, fs: AsyncFS, *, native_shell: ShellEnvMixin | None = None
+    ) -> None:
         self._fs = fs
+        self._native_shell = native_shell
         self._lock = asyncio.Lock()
         self._cached_raw: str | None = None
         self._cached_index: dict[str, Any] = {
@@ -1251,12 +1248,15 @@ class FactGraph:
                 check_nanoda=bool(is_target and not has_deliverable_roots),
             )
             build_res = raw_build_res.strip_stage_prefix(stage_dir)
+        except ValueError as exc:
+            build_res = SeeleBuildResult(status="failed", error=str(exc))
         finally:
             await self._fs.delete(stage_dir)
 
         unsound_tokens = _find_unsound_constructs(lean_source)
-        excluded_imps = _find_excluded_imports(lean_source)
-        stock_adapted = False
+        excluded_imps = (
+            _find_excluded_imports(lean_source) if build_res.is_kernel_sound else []
+        )
         adapted_err: str | None = None
         if build_res.is_kernel_sound and not unsound_tokens and not excluded_imps:
             adapted_src = build_res.adapted_source_for(
@@ -1264,21 +1264,21 @@ class FactGraph:
             )
             if adapted_src is not None:
                 adapted_unsound = _find_unsound_constructs(adapted_src)
-                adapted_excl = _find_excluded_imports(adapted_src)
                 if _has_sorry_or_admit(adapted_src) or adapted_unsound:
                     adapted_err = (
                         f"kernel_reject: scheme_c_v3 adapted source contains "
                         f"forbidden construct(s) {adapted_unsound or ['sorry']}"
                     )
-                elif adapted_excl:
+                elif adapted_src != lean_source:
                     adapted_err = (
-                        f"kernel_reject: scheme_c_v3 adapted source imports "
-                        f"excluded module(s) {adapted_excl}"
+                        "kernel_reject: scheme_c_v3 changed the submitted source"
                     )
-                else:
-                    lean_source = adapted_src
-                    stock_adapted = True
 
+        if not adapted_err and any(
+            sc.source_modified or sc.status == "adapted_pass"
+            for sc in build_res.scheme_c_results.values()
+        ):
+            adapted_err = "kernel_reject: scheme_c_v3 changed staged source"
         if (
             not build_res.is_kernel_sound
             or unsound_tokens
@@ -1326,21 +1326,16 @@ class FactGraph:
                 diagnostics=diags,
             )
 
-        # Keep existing exported Submission/F_<fact_id>.lean synchronized with Stock-clean source
-        sub_fact_path = f"Submission/F_{fact_id}.lean"
-        if await self._fs.read_text(sub_fact_path) is not None:
-            await self._fs.write_text(
-                sub_fact_path, _danus_to_submission_source(lean_source)
-            )
-
-        # Final target gate: verify Submission + Solution under scheme_c_v3 (+ Nanoda), excluding Challenge.lean
-        if is_target and has_deliverable_roots:
+        # A target flag can lead to solved status. Verify the actual deliverable
+        # (or the submitted fact itself in a standalone research project) first.
+        if is_target:
             target_gate = await self._verify_deliverable_roots(
                 seele=seele,
                 candidate_fact=(fact_id, lean_source),
+                candidate_theorem=resolved_thm,
                 check_nanoda=True,
             )
-            if not target_gate["ok"]:
+            if not target_gate["ok"] or target_gate.get("native_verified") is not True:
                 t_reason = str(
                     target_gate.get("reason") or "target root verification failed"
                 )
@@ -1367,8 +1362,6 @@ class FactGraph:
                     build_result=t_build,
                     diagnostics=t_diags or ((t_reason,) if t_reason else ()),
                 )
-            if target_gate.get("adapted_modules"):
-                stock_adapted = True
 
         # Admit into content-addressed FactGraph DAG atomically under self._lock
         fact = Fact(
@@ -1427,9 +1420,12 @@ class FactGraph:
             kind="verification",
             title=f"fact_submit accepted ({fact_id})",
             body=(
-                f"Seele verified {fact.lean_module}.{fact.theorem_name} "
-                f"(0 sorry, standard axioms only"
-                f"{', scheme_c_v3 adapted' if stock_adapted else ''})."
+                f"Seele accepted {fact.lean_module}.{fact.theorem_name}."
+                + (
+                    " Native Stock Lean verified the target and its axioms."
+                    if is_target
+                    else ""
+                )
             ),
             status="verified",
             refs=[fact_id, *preds],
@@ -1439,7 +1435,7 @@ class FactGraph:
                 "theorem_name": fact.theorem_name,
                 "is_target": is_target,
                 "attempts": build_res.attempts,
-                "stock_adapted": stock_adapted,
+                "native_target_verified": is_target,
             },
         )
         return FactSubmissionOutcome(
@@ -1447,7 +1443,6 @@ class FactGraph:
             fact_id=fact_id,
             lean_path=mod_path,
             build_result=build_res,
-            stock_adapted=stock_adapted,
         )
 
     async def descendants(self, fact_id: str) -> list[str]:
@@ -1548,10 +1543,10 @@ class FactGraph:
                 self._fact_cache if index is self._cached_index else None,
             )
 
-    async def _load_lake_layout(
-        self,
+    @staticmethod
+    def _lake_layout(
+        raw_lakefile: str | None,
     ) -> tuple[dict[str, Any] | None, str, dict[str, str]]:
-        raw_lakefile = await self._fs.read_text("lakefile.toml")
         if not raw_lakefile:
             return None, "", {}
         try:
@@ -1601,28 +1596,40 @@ class FactGraph:
             if txt is not None:
                 return cand, txt, False
 
-        if mod_name.startswith("Submission.F_"):
-            fid = mod_name.split(".", 1)[1][2:]
+        if fact := re.fullmatch(r"Submission\.F_([0-9a-f]{16})", mod_name):
+            fid = fact[1]
             if candidate_fact is not None and fid == candidate_fact[0]:
-                return (
-                    f"Submission/F_{fid}.lean",
-                    _danus_to_submission_source(candidate_fact[1]),
-                    True,
-                )
-            danus_src = self._lean_source_cache.get(fid)
-            if danus_src is None:
-                danus_src = await self._fs.read_text(lean_module_path(fid))
-            if danus_src is not None:
-                return (
-                    f"Submission/F_{fid}.lean",
-                    _danus_to_submission_source(danus_src),
-                    True,
-                )
+                return prefixed, project_fact(candidate_fact[1]), True
+            # The graph can outlive external edits or deletions. Reuse cached
+            # bytes only while they still match the current workspace source.
+            current = await self._fs.read_text(lean_module_path(fid))
+            async with self._lock:
+                cached = self._lean_source_cache.get(fid)
+                if cached is not None and cached != current:
+                    self._lean_source_cache.pop(fid)
+                    cached = None
+            if current is not None:
+                source = cached if cached is not None else current
+                return prefixed, project_fact(source), True
         return None
 
-    async def _verify_deliverable_roots(
+    async def _verify_deliverable_roots(self, **kwargs: Any) -> dict[str, Any]:
+        try:
+            return await self._verify_staged_roots(**kwargs)
+        except (ValueError, OSError, EnvError) as exc:
+            reason = f"target_reject: {exc}"
+            return {
+                "ok": False,
+                "status": "failed",
+                "reason": reason,
+                "diagnostics": [reason],
+                "adapted_modules": [],
+            }
+
+    async def _verify_staged_roots(
         self,
         *,
+        candidate_theorem: str = "",
         seele: SeeleClient,
         root_modules: Sequence[str] | None = None,
         candidate_fact: tuple[str, str] | None = None,
@@ -1630,10 +1637,20 @@ class FactGraph:
         allow_digest_cache: bool = False,
     ) -> dict[str, Any]:
         """Stage and verify ``Submission`` (+ ``Solution``), excluding ``Challenge.lean``."""
-        lake_cfg, pkg_src_dir, lib_src_dirs = await self._load_lake_layout()
         local_ext_roots = _EXTERNAL_IMPORT_ROOTS - {"Danus"}
 
+        config = await self._fs.read_text("config.json")
+        raw_lake = await self._fs.read_text("lakefile.toml")
+        lake_cfg, pkg_src_dir, lib_src_dirs = self._lake_layout(raw_lake)
+        raw_toolchain = await self._fs.read_text("lean-toolchain")
+        raw_manifest = await self._fs.read_text("lake-manifest.json")
+        async with self._lock:
+            index = await self._load_index()
+            revoked = set(index["revoked"])
+            active = set(index["active"])
+
         requested_roots = list(root_modules) if root_modules else []
+        standalone_names: tuple[str, ...] = ()
         if not requested_roots:
             sub_found = await self._resolve_workspace_module(
                 "Submission",
@@ -1647,28 +1664,47 @@ class FactGraph:
                 lib_src_dirs=lib_src_dirs,
                 candidate_fact=candidate_fact,
             )
-            if sub_found is None and sol_found is None:
-                return {
-                    "ok": True,
-                    "skipped": True,
-                    "status": "ok",
-                    "reason": "",
-                    "diagnostics": [],
-                    "adapted_modules": [],
+            if sub_found is not None and sol_found is not None:
+                requested_roots = ["Submission", "Solution"]
+            else:
+                declared = {
+                    lib.get("name")
+                    for lib in (lake_cfg or {}).get("lean_lib", [])
+                    if isinstance(lib, dict)
                 }
-            if sub_found is not None:
-                requested_roots.append("Submission")
-            if sol_found is not None:
-                requested_roots.append("Solution")
+                if (
+                    config is not None
+                    or sub_found
+                    or sol_found
+                    or declared & {"Solution", "Submission"}
+                ):
+                    raise ValueError("both Submission and Solution are required")
+                # Standalone projects use their actual target modules, never a
+                # skipped check or a target reconstructed from a cached proof.
+                if candidate_fact:
+                    requested_roots = [lean_module_name(candidate_fact[0])]
+                    standalone_names = (requested_roots[0] + "." + candidate_theorem,)
+                else:
+                    targets = await self.target_facts()
+                    requested_roots = [lean_module_name(f.fact_id) for f in targets]
+                    standalone_names = tuple(
+                        f"{lean_module_name(f.fact_id)}.{f.theorem_name}"
+                        for f in targets
+                    )
+                if not requested_roots:
+                    raise ValueError("no deliverable or standalone targets")
 
         staged_map: dict[str, str] = {}
         mod_to_rel: dict[str, str] = {}
         materialized_paths: set[str] = set()
+        fact_ids: set[str] = set()
         staged_root_libs: set[str] = set()
         pending_mods: list[str] = []
 
         for r_mod in requested_roots:
             r_clean = r_mod[:-5].replace("/", ".") if r_mod.endswith(".lean") else r_mod
+            if not re.fullmatch(r"[\w']+(?:\.[\w']+)*", r_clean):
+                raise ValueError("invalid target module name")
             r_root = r_clean.split(".", 1)[0]
             if r_root in _EXCLUDED_TARGET_LIBS:
                 reason = (
@@ -1685,39 +1721,8 @@ class FactGraph:
             if r_clean not in pending_mods:
                 pending_mods.append(r_clean)
 
-        # Include clean shared workspace helper libs (e.g. ChallengeDeps)
-        if lake_cfg is not None and isinstance(lake_cfg.get("lean_lib"), list):
-            for lib_entry in lake_cfg["lean_lib"]:
-                if not isinstance(lib_entry, dict):
-                    continue
-                lib_name = lib_entry.get("name")
-                if not isinstance(lib_name, str) or not lib_name:
-                    continue
-                root_lib = lib_name.split(".", 1)[0]
-                if root_lib in _EXCLUDED_WORKSPACE_LIBS or root_lib == "Danus":
-                    continue
-                found_helper = await self._resolve_workspace_module(
-                    lib_name,
-                    pkg_src_dir=pkg_src_dir,
-                    lib_src_dirs=lib_src_dirs,
-                    candidate_fact=candidate_fact,
-                )
-                if found_helper is not None:
-                    h_rel, h_src, _ = found_helper
-                    if not _has_sorry_or_admit(h_src) and not _find_unsound_constructs(
-                        h_src
-                    ):
-                        staged_map[h_rel] = h_src
-                        mod_to_rel[lib_name] = h_rel
-                        staged_root_libs.add(root_lib)
-                        for imp in _extract_local_imports(
-                            h_src,
-                            external_roots=local_ext_roots,
-                            excluded_roots=_EXCLUDED_TARGET_LIBS,
-                        ):
-                            if imp not in pending_mods:
-                                pending_mods.append(imp)
-
+        # Walk exactly the selected import graph. An unrelated declared library
+        # is not a dependency, even if it exists in the workspace.
         inspected: set[str] = set()
         while pending_mods:
             mod_name = pending_mods.pop(0)
@@ -1757,6 +1762,18 @@ class FactGraph:
                     }
                 continue
             rel_path, src_txt, was_materialized = found
+            fact_ref = re.fullmatch(r"(?:Submission|Danus)\.F_([0-9a-f]{16})", mod_name)
+            if fact_ref:
+                fid = fact_ref[1]
+                fact_ids.add(fid)
+                if fid in revoked:
+                    raise ValueError(f"imported revoked fact {fid}")
+                if (
+                    was_materialized
+                    and fid not in active
+                    and (not candidate_fact or candidate_fact[0] != fid)
+                ):
+                    raise ValueError(f"cannot project inactive fact {fid}")
             forbid_roots = (
                 _EXCLUDED_TARGET_LIBS | {"Solution"}
                 if root in ("Submission", "Danus")
@@ -1813,10 +1830,63 @@ class FactGraph:
                 if imp not in inspected and imp not in pending_mods:
                     pending_mods.append(imp)
 
+        native: NativeTarget | None = None
+        if standalone_names:
+            native = NativeTarget(tuple(requested_roots), standalone_names)
+        elif "Solution" in requested_roots or "Submission" in requested_roots:
+            if "Solution" not in mod_to_rel or "Submission" not in mod_to_rel:
+                raise ValueError("both Submission and Solution are required")
+            solution = staged_map[mod_to_rel["Solution"]]
+            if "Submission" not in imports(solution):
+                raise ValueError("Solution must import Submission")
+            projected = {
+                mod.replace(".", "/") + ".lean": staged_map[rel].encode()
+                for mod, rel in mod_to_rel.items()
+                if mod.split(".")[0] == "Submission"
+            }
+            if project_submission(projected) != projected:
+                raise ValueError("Submission modules outside the submission closure")
+            if config is not None:
+                native = solution_target(config)
+            else:
+                # Plain projects without a benchmark config must supply simple
+                # named declarations in both entry points.
+                names = []
+                for root_name in ("Submission", "Solution"):
+                    src = _strip_lean_comments_and_strings(
+                        staged_map[mod_to_rel[root_name]]
+                    )
+                    decls = re.findall(r"(?m)^\s*(?:theorem|lemma)\s+([\w'.]+)", src)
+                    if not decls:
+                        raise ValueError(f"no named target in {root_name}")
+                    namespaces = re.findall(r"(?m)^\s*namespace\s+(\S+)", src)
+                    if namespaces:
+                        if namespaces != ["Submission"] or root_name != "Submission":
+                            raise ValueError(
+                                "provide config.json for namespaced targets"
+                            )
+                        decls = ["Submission." + decl for decl in decls]
+                    names.extend(decls)
+                if len(set(names)) != len(names):
+                    raise ValueError("ambiguous target names")
+                native = NativeTarget(("Solution",), tuple(names))
+
         def _compute_snapshot_digest(files_map: dict[str, str]) -> str:
             h = hashlib.sha256()
             h.update(
                 f"nanoda={bool(check_nanoda)}|stock={seele.effective_stock_compat}\n".encode()
+            )
+            h.update(
+                json.dumps(
+                    [
+                        raw_lake,
+                        raw_toolchain,
+                        raw_manifest,
+                        config,
+                        requested_roots,
+                        standalone_names,
+                    ]
+                ).encode()
             )
             for rel, content in sorted(files_map.items()):
                 h.update(f"{rel}\0{len(content)}\0".encode())
@@ -1835,6 +1905,7 @@ class FactGraph:
             return {
                 "ok": True,
                 "cached": True,
+                "native_verified": True,
                 "status": "ok",
                 "reason": "",
                 "diagnostics": [],
@@ -1854,126 +1925,124 @@ class FactGraph:
         try:
             for rel_path, content in sorted(staged_map.items()):
                 await self._fs.write_text(f"{stage_dir}/{rel_path}", content)
-            if lake_cfg is not None:
-                raw_toolchain = await self._fs.read_text("lean-toolchain")
-                raw_manifest = await self._fs.read_text("lake-manifest.json")
-                requires = lake_cfg.get("require")
-                has_requires = isinstance(requires, list) and len(requires) > 0
-                if raw_toolchain is not None and (
-                    not has_requires or raw_manifest is not None
-                ):
-                    await self._fs.write_text(
-                        f"{stage_dir}/lean-toolchain", raw_toolchain
-                    )
-                    if raw_manifest is not None:
-                        await self._fs.write_text(
-                            f"{stage_dir}/lake-manifest.json", raw_manifest
-                        )
-                    staged_toml = _render_staged_lakefile(
-                        lake_cfg,
-                        staged_root_libs,
-                        set(staged_map),
-                        default_targets=default_targets,
-                        include_danus_lib=("Danus" in staged_root_libs),
-                    )
-                    await self._fs.write_text(f"{stage_dir}/lakefile.toml", staged_toml)
+            if raw_lake is not None and lake_cfg is None:
+                raise ValueError("invalid lakefile.toml")
+            if lake_cfg and lake_cfg.get("require") and raw_manifest is None:
+                raise ValueError("missing Lake dependency manifest")
+            if raw_manifest is not None:
+                await self._fs.write_text(
+                    f"{stage_dir}/lake-manifest.json", raw_manifest
+                )
+            staged_toml = _render_staged_lakefile(
+                lake_cfg or {},
+                staged_root_libs,
+                set(staged_map),
+                default_targets=default_targets,
+                include_danus_lib=("Danus" in staged_root_libs),
+            )
+            await self._fs.write_text(f"{stage_dir}/lakefile.toml", staged_toml)
+            await self._fs.write_text(
+                f"{stage_dir}/lean-toolchain",
+                raw_toolchain if raw_toolchain is not None else TOOLCHAIN + "\n",
+            )
             raw_res = await seele.build(
                 stage_dir,
+                stock_compat_mode="scheme_c_v3" if check_nanoda else None,
                 stock_compat_modules=tuple(target_modules),
                 check_nanoda=check_nanoda,
             )
             build_res = raw_res.strip_stage_prefix(stage_dir)
-        finally:
-            await self._fs.delete(stage_dir)
-
-        if not build_res.is_kernel_sound:
-            reason = build_res.rejection_reason()
-            diags = build_res.error_diagnostics() or ([reason] if reason else [])
-            return {
-                "ok": False,
-                "status": build_res.status,
-                "reason": reason,
-                "diagnostics": diags,
-                "build_result": build_res,
-                "adapted_modules": [],
-            }
-
-        for sc_mod, sc in build_res.scheme_c_results.items():
-            sc_root = sc_mod.split(".", 1)[0]
-            if sc_root not in ("Submission", "Danus") and (
-                sc.status == "adapted_pass" or sc.source_modified
-            ):
-                reason = (
-                    f"target_reject: frozen module '{sc_mod}' cannot be modified "
-                    "by scheme_c_v3 adaptation"
-                )
+            if not build_res.is_kernel_sound:
+                reason = build_res.rejection_reason()
                 return {
                     "ok": False,
-                    "status": "failed",
+                    "status": build_res.status,
                     "reason": reason,
-                    "diagnostics": [reason],
+                    "diagnostics": build_res.error_diagnostics() or [reason],
                     "build_result": build_res,
                     "adapted_modules": [],
                 }
-
-        writes_to_persist: dict[str, str] = {}
-        adapted_modules: list[str] = []
-        for mod_name, rel_path in mod_to_rel.items():
-            root = mod_name.split(".", 1)[0]
-            if root not in ("Submission", "Danus"):
-                continue
-            adapted_src = build_res.adapted_source_for(mod_name, rel_path)
-            if adapted_src is not None:
-                forbid_roots = (
-                    _EXCLUDED_WORKSPACE_LIBS
-                    if root == "Danus"
-                    else _EXCLUDED_TARGET_LIBS | {"Solution"}
+            for mod, result in build_res.scheme_c_results.items():
+                if result.source_modified or result.status == "adapted_pass":
+                    raise ValueError(f"scheme_c_v3 changed source for {mod}")
+            # An older service may retry without check_nanoda. A successful
+            # build alone cannot establish that the independent check ran.
+            if check_nanoda:
+                for mod in target_modules:
+                    receipt = build_res.scheme_c_results.get(mod)
+                    if (
+                        receipt is None
+                        or receipt.module != mod
+                        or receipt.nanoda_verdict != "pass"
+                    ):
+                        raise ValueError(f"missing NanoDa pass for {mod}")
+            if native is not None:
+                if not standalone_names:
+                    if not raw_lake or not raw_toolchain:
+                        raise ValueError(
+                            "missing native Lake project or lean-toolchain"
+                        )
+                    # Only the speculative stage may use a synthesized lakefile.
+                    await self._fs.write_text(f"{stage_dir}/lakefile.toml", raw_lake)
+                shell = (
+                    self._native_shell
+                    if self._native_shell is not None
+                    else seele.exec_env
                 )
-                bad_unsound = _find_unsound_constructs(adapted_src)
-                bad_imps = _find_excluded_imports(
-                    adapted_src, excluded_roots=forbid_roots
-                )
-                if _has_sorry_or_admit(adapted_src) or bad_unsound:
-                    reason = (
-                        f"target_reject: scheme_c_v3 adapted source for {rel_path} "
-                        f"contains forbidden construct(s) {bad_unsound or ['sorry']}"
-                    )
-                    return {
-                        "ok": False,
-                        "status": "failed",
-                        "reason": reason,
-                        "diagnostics": [reason],
-                        "build_result": build_res,
-                        "adapted_modules": [],
-                    }
-                if bad_imps:
-                    reason = (
-                        f"target_reject: scheme_c_v3 adapted source for {rel_path} "
-                        f"imports excluded module(s) {bad_imps}"
-                    )
-                    return {
-                        "ok": False,
-                        "status": "failed",
-                        "reason": reason,
-                        "diagnostics": [reason],
-                        "build_result": build_res,
-                        "adapted_modules": [],
-                    }
-                writes_to_persist[rel_path] = adapted_src
-                staged_map[rel_path] = adapted_src
-                adapted_modules.append(mod_name)
-            elif rel_path in materialized_paths:
-                writes_to_persist[rel_path] = staged_map[rel_path]
+                await verify_native(self._fs, shell, stage_dir, native)
+                staged_inputs = {
+                    **staged_map,
+                    "lakefile.toml": staged_toml if standalone_names else raw_lake,
+                    "lean-toolchain": raw_toolchain or TOOLCHAIN + "\n",
+                }
+                if raw_manifest is not None:
+                    staged_inputs["lake-manifest.json"] = raw_manifest
+                for rel, expected in staged_inputs.items():
+                    if await self._fs.read_text(f"{stage_dir}/{rel}") != expected:
+                        raise ValueError(
+                            f"staged input changed during verification: {rel}"
+                        )
+        finally:
+            await self._fs.delete(stage_dir)
 
-        for rel_path, content in sorted(writes_to_persist.items()):
-            await self._fs.write_text(rel_path, content)
-            if rel_path.startswith("Danus/F_") and rel_path.endswith(".lean"):
-                fid = rel_path[len("Danus/F_") : -len(".lean")]
+        if native is not None:
+            # A worker may have edited the workspace while the native build ran.
+            inputs = {
+                **staged_map,
+                "config.json": config,
+                "lakefile.toml": raw_lake,
+                "lean-toolchain": raw_toolchain,
+                "lake-manifest.json": raw_manifest,
+            }
+            for rel_path, expected in inputs.items():
+                if candidate_fact and rel_path == lean_module_path(candidate_fact[0]):
+                    continue
+                if rel_path in materialized_paths:
+                    expected = None
+                if await self._fs.read_text(rel_path) != expected:
+                    raise ValueError(f"input changed during verification: {rel_path}")
+
+            # A helper-only probe must remain stage-only. Publish on a full
+            # native pass while holding the graph lock against revocations.
+            if not standalone_names and fact_ids:
                 async with self._lock:
-                    if fid in self._cached_index.get("active", {}):
-                        self._lean_source_cache[fid] = content
+                    current = await self._load_index()
+                    if fact_ids.intersection(current["revoked"]) or not (
+                        fact_ids & active
+                    ).issubset(current["active"]):
+                        raise ValueError("fact revoked during verification")
+                    for rel_path in sorted(materialized_paths):
+                        fid = rel_path.rsplit("/F_", 1)[1].removesuffix(".lean")
+                        if candidate_fact and fid == candidate_fact[0]:
+                            continue
+                        raw = await self._fs.read_text(lean_module_path(fid))
+                        if raw is None or project_fact(raw) != staged_map[rel_path]:
+                            raise ValueError(f"fact changed during verification: {fid}")
+                    if check_nanoda:
+                        for rel_path in sorted(materialized_paths):
+                            await self._fs.write_text(rel_path, staged_map[rel_path])
 
-        if check_nanoda and root_modules is None:
+        if check_nanoda and root_modules is None and native is not None:
             self._last_verified_target_digest = _compute_snapshot_digest(staged_map)
 
         return {
@@ -1982,7 +2051,8 @@ class FactGraph:
             "reason": "",
             "diagnostics": [],
             "build_result": build_res,
-            "adapted_modules": adapted_modules,
+            "adapted_modules": [],
+            "native_verified": native is not None,
         }
 
     async def verify_workspace_target(
@@ -1993,7 +2063,7 @@ class FactGraph:
         author: str = "main",
         check_nanoda: bool = True,
     ) -> dict[str, Any]:
-        """Verify final ``Submission`` + ``Solution`` roots under ``scheme_c_v3`` (+ Nanoda)."""
+        """Check the current target closure with Seele and native Stock Lean."""
         outcome = await self._verify_deliverable_roots(
             seele=seele,
             root_modules=None,
@@ -2001,8 +2071,10 @@ class FactGraph:
             check_nanoda=check_nanoda,
             allow_digest_cache=True,
         )
-        if outcome["ok"]:
+        if outcome["ok"] and outcome.get("native_verified") is True:
             return outcome
+        if outcome["ok"]:
+            outcome = {"ok": False, "reason": "missing native target verification"}
 
         self._last_verified_target_digest = None
         demoted_ids: list[str] = []
@@ -2029,7 +2101,7 @@ class FactGraph:
                 author=author,
                 kind="verification",
                 title="Target root verification failed (Submission + Solution)",
-                body=f"Stock Lean scheme_c_v3 root verification failed: {reason}",
+                body=f"Target root verification failed: {reason}",
                 status="refuted",
                 refs=demoted_ids,
                 extra={
@@ -2048,47 +2120,23 @@ class FactGraph:
         target: str = "Submission.lean",
         check_nanoda: bool = False,
     ) -> dict[str, Any]:
-        """Verify workspace Lean target(s) via Seele + ``scheme_c_v3`` without ``Challenge.lean``."""
+        """Check a workspace module or verify the native Submission/Solution pair."""
         raw = str(target or "").strip().lstrip("./")
-        if raw in (
-            "",
-            ".",
-            "root",
-            "Submission",
-            "Submission.lean",
-            "Solution",
-            "Solution.lean",
-        ):
-            sub_txt = await self._fs.read_text("Submission.lean")
-            sol_txt = await self._fs.read_text("Solution.lean")
-            roots: list[str] | None = None
-            if raw in ("Submission", "Submission.lean") and sol_txt is None:
-                roots = ["Submission"]
-            elif (
-                raw in ("Submission", "Submission.lean")
-                and sub_txt is not None
-                and sol_txt is not None
-            ):
-                roots = ["Submission", "Solution"]
-            elif raw in ("Solution", "Solution.lean"):
-                roots = (
-                    ["Submission", "Solution"] if sub_txt is not None else ["Solution"]
-                )
-            res = await self._verify_deliverable_roots(
-                seele=seele,
-                root_modules=roots,
-                candidate_fact=None,
-                check_nanoda=check_nanoda,
-                allow_digest_cache=False,
-            )
+        # Resolve entry points via the same Lake layout as a full target
+        # check. Looking only at root-level files misses projects with srcDir.
+        if raw in ("", ".", "root"):
+            roots = None
+        elif raw in ("Submission", "Submission.lean", "Solution", "Solution.lean"):
+            roots = ["Submission", "Solution"]
         else:
-            res = await self._verify_deliverable_roots(
-                seele=seele,
-                root_modules=[raw],
-                candidate_fact=None,
-                check_nanoda=check_nanoda,
-                allow_digest_cache=False,
-            )
+            roots = [raw]
+        res = await self._verify_deliverable_roots(
+            seele=seele,
+            root_modules=roots,
+            candidate_fact=None,
+            check_nanoda=check_nanoda,
+            allow_digest_cache=False,
+        )
         return {
             "ok": bool(res.get("ok", False)),
             "status": str(res.get("status") or ("ok" if res.get("ok") else "failed")),

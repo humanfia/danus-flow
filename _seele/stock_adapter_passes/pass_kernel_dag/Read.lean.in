@@ -1,0 +1,36 @@
+@(open Lean in @(by_elab
+    let kdname (s : String) : Name :=
+      (s.splitOn ".").foldl (fun n a => match a.toNat? with
+        | some i => Name.num n i
+        | none => Name.str n a) Name.anonymous
+    let kdbinder (s : String) : BinderInfo :=
+      match s with
+      | "i" => .implicit
+      | "s" => .strictImplicit
+      | "c" => .instImplicit
+      | _ => .default
+    let kdread (text : String) : Option Expr := do
+      let mut us : Array Level := #[]
+      let mut es : Array Expr := #[]
+      for row in text.splitOn "\n" do
+        match row.splitOn " " with
+        | ["z"] => us := us.push Level.zero
+        | ["u", n] => us := us.push (.param (kdname n))
+        | ["s", i] => us := us.push (.succ (← us[← i.toNat?]?))
+        | ["m", i, j] => us := us.push (.max (← us[← i.toNat?]?) (← us[← j.toNat?]?))
+        | ["i", i, j] => us := us.push (.imax (← us[← i.toNat?]?) (← us[← j.toNat?]?))
+        | "c" :: n :: ls => es := es.push (.const (kdname n) (← ls.mapM fun s => do us[← s.toNat?]?))
+        | ["v", i] => es := es.push (.bvar (← i.toNat?))
+        | ["a", f, x] => es := es.push (.app (← es[← f.toNat?]?) (← es[← x.toNat?]?))
+        | ["l", bi, t, b] => es := es.push (.lam `x (← es[← t.toNat?]?) (← es[← b.toNat?]?) (kdbinder bi))
+        | ["p", bi, t, b] => es := es.push (.forallE `x (← es[← t.toNat?]?) (← es[← b.toNat?]?) (kdbinder bi))
+        | ["d", nd, t, v, b] => es := es.push (.letE `x (← es[← t.toNat?]?) (← es[← v.toNat?]?) (← es[← b.toNat?]?) (nd == "1"))
+        | ["r", n, i, b] => es := es.push (.proj (kdname n) (← i.toNat?) (← es[← b.toNat?]?))
+        | ["t", i] => es := es.push (.sort (← us[← i.toNat?]?))
+        | ["n", i] => es := es.push (.lit (.natVal (← i.toNat?)))
+        | "q" :: cs => es := es.push (.lit (.strVal (.ofList (← cs.mapM fun s => do return Char.ofNat (← s.toNat?)))))
+        | _ => failure
+      es.back?
+    let some e := kdread DAG_LITERAL | throwError "malformed proof DAG"
+    return e
+  ))

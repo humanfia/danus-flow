@@ -3,7 +3,7 @@
 Three public entries:
 
 - ``danus_flow:research`` (default): MainAgent strategy loop + parallel WorkerAgent swarm
-  with content-addressed Lean 4 FactGraph and Seele as sole kernel-sound write gate.
+  with content-addressed Lean 4 FactGraph and native Stock Lean target verification.
 - ``danus_flow:write_paper``: Isolated Author sub-flow rendering the verified FactGraph
   closure into a LaTeX manuscript citing exact Lean theorem certificates.
 - ``danus_flow:human_summary``: Isolated Summarizer sub-flow fed only scrubbed verified

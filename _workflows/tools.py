@@ -389,7 +389,7 @@ GM_SEARCH_TOOL = FakeTool(
 )
 FACT_SUBMIT_TOOL = FakeTool(
     name="fact_submit",
-    about="Submit a candidate Lean 4 fact through Seele + Stock Lean verification into FactGraph.",
+    about="Submit a fact through Seele. Targets also require native Stock Lean verification.",
     call=_handle_fact_submit,
     takes=FactSubmitInput,
 )
@@ -415,7 +415,7 @@ LEAN_BUILD_TOOL = FakeTool(
     name="lean_build",
     about=(
         "Verify workspace Lean module(s) (`Submission`, `Solution`, or a `.lean` path) "
-        "via Seele with Stock Lean (`scheme_c_v3`) compatibility, excluding `Challenge.lean`."
+        "via Seele and check deliverable roots with native Stock Lean, excluding `Challenge.lean`."
     ),
     call=_handle_lean_build,
     takes=LeanBuildInput,

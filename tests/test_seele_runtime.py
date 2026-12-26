@@ -179,7 +179,7 @@ async def test_seele_client_search_unwraps_real_query_result_schema() -> None:
     client = SeeleClient(
         env,  # type: ignore[arg-type]
         endpoint="unix:///tmp/s.sock",
-        account="ds",
+        account="sample",
         tier="existing",
     )
     hits = await client.search("IsNoetherianRing", limit=3)
@@ -200,7 +200,7 @@ async def test_seele_client_search_unwraps_real_query_result_schema() -> None:
     client_empty = SeeleClient(
         env_empty,  # type: ignore[arg-type]
         endpoint="unix:///tmp/s.sock",
-        account="ds",
+        account="sample",
         tier="existing",
     )
     assert await client_empty.search("nope", limit=3) == []
@@ -274,7 +274,7 @@ async def test_open_seele_native_service_spec_bridge_and_leases(
         async with open_seele(
             ws,  # type: ignore[arg-type]
             endpoint="@service:test-svc",
-            account="ds",
+            account="sample",
         ) as client:
             assert client.tier == "existing"
             assert client.endpoint.startswith("tcp://127.0.0.1:")
@@ -305,29 +305,29 @@ async def test_seele_search_exclude_same_problem_and_sources_preserves_mathlib()
 ):
     raw_payload = [
         {
-            "query": "derived_direct_summand regular ring",
+            "query": "derived_sample_task regular ring",
             "verdict": "ok",
             "hits": [
                 {
-                    "name": "Submission.derived_direct_summand",
-                    "module": "DirectSummand.Submission",
-                    "statement": "theorem derived_direct_summand : True",
+                    "name": "Submission.derived_sample_task",
+                    "module": "SampleTask.Submission",
+                    "statement": "theorem derived_sample_task : True",
                     "source": "library",
                     "dataset": "open_problems",
                     "score": 9.9,
                 },
                 {
-                    "name": "direct_summand_leak",
+                    "name": "sample_task_leak",
                     "module": "External.Bench",
-                    "statement": "theorem direct_summand_leak : True",
+                    "statement": "theorem sample_task_leak : True",
                     "source": "external-bench",
                     "dataset": "external-bench",
                     "score": 9.5,
                 },
                 {
-                    "name": "IsRegularRing.direct_summand_helper",
+                    "name": "IsRegularRing.sample_task_helper",
                     "module": "Mathlib.RingTheory.Regular.IsRegularRing",
-                    "statement": "lemma IsRegularRing.direct_summand_helper : True",
+                    "statement": "lemma IsRegularRing.sample_task_helper : True",
                     "source": "mathlib",
                     "dataset": "mathlib",
                     "score": 8.7,
@@ -338,7 +338,7 @@ async def test_seele_search_exclude_same_problem_and_sources_preserves_mathlib()
                     "statement": "lemma local_lem : True",
                     "source": "build",
                     "dataset": "build",
-                    "metadata": {"account": "danus_ds"},
+                    "metadata": {"account": "danus_sample"},
                     "score": 8.4,
                 },
             ],
@@ -352,20 +352,20 @@ async def test_seele_search_exclude_same_problem_and_sources_preserves_mathlib()
     client = SeeleClient(
         env,  # type: ignore[arg-type]
         endpoint="tcp://127.0.0.1:29500",
-        account="danus_ds",
+        account="danus_sample",
         tier="existing",
         exclude_sources=("external-bench",),
-        exclude_same_problem="direct_summand",
+        exclude_same_problem="sample_task",
     )
-    hits = await client.search("derived_direct_summand regular ring", limit=2)
+    hits = await client.search("derived_sample_task regular ring", limit=2)
     assert "-k" in env.commands[0]
     k_idx = env.commands[0].index("-k")
     assert int(env.commands[0][k_idx + 1]) == 22
     assert [h.name for h in hits] == [
-        "IsRegularRing.direct_summand_helper",
+        "IsRegularRing.sample_task_helper",
         "Danus.F_1234.local_lem",
     ]
-    assert "direct_summand" in client.anti_copy_prompt_notice()
+    assert "sample_task" in client.anti_copy_prompt_notice()
 
 
 async def test_open_seele_service_spec_falls_back_to_standalone_bridge_when_sandbox_blocks_session(
@@ -536,19 +536,19 @@ async def test_seele_build_scheme_c_v3_rejects_paperlean_false_positives_and_par
             "status": "ok",
             "modules": [
                 {
-                    "name": "Submission.F_a168d58ee7c854f2",
+                    "name": "Submission.F_fedcba9876543210",
                     "state": "built",
                     "messages": [],
                 }
             ],
             "scheme_c_results": {
-                "Submission.F_a168d58ee7c854f2": {
+                "Submission.F_fedcba9876543210": {
                     "status": "failed",
                     "stock_verified": False,
                     "source_modified": False,
                     "diagnostics": [
                         {
-                            "file": "Submission/F_a168d58ee7c854f2.lean",
+                            "file": "Submission/F_fedcba9876543210.lean",
                             "pos": {"line": 38, "column": 8},
                             "severity": "error",
                             "text": "failed to synthesize\n  Module R M",
@@ -562,17 +562,17 @@ async def test_seele_build_scheme_c_v3_rejects_paperlean_false_positives_and_par
             "status": "ok",
             "modules": [
                 {
-                    "name": "Submission.F_a60d65126c1b85e7",
+                    "name": "Submission.F_0123456789abcdef",
                     "state": "built",
                     "messages": [],
                 }
             ],
             "scheme_c_results": {
-                "Submission.F_a60d65126c1b85e7": {
+                "Submission.F_0123456789abcdef": {
                     "status": "timeout",
                     "stock_verified": False,
                     "diagnostics": [
-                        "Submission/F_a60d65126c1b85e7.lean:112:4: error: "
+                        "Submission/F_0123456789abcdef.lean:112:4: error: "
                         "(deterministic) timeout at `whnf`, maximum number of "
                         "heartbeats (200000) has been reached"
                     ],
@@ -634,7 +634,7 @@ async def test_seele_build_scheme_c_v3_rejects_paperlean_false_positives_and_par
     client = SeeleClient(
         env,  # type: ignore[arg-type]
         endpoint="tcp://127.0.0.1:29500",
-        account="danus_wj",
+        account="danus_demo",
         tier="existing",
         stock_compat="scheme_c_v3",
         max_infra_retries=0,
@@ -642,20 +642,20 @@ async def test_seele_build_scheme_c_v3_rejects_paperlean_false_positives_and_par
 
     r1 = await client.build(
         ".danus/stage_1",
-        stock_compat_modules=("Submission.F_a168d58ee7c854f2",),
+        stock_compat_modules=("Submission.F_fedcba9876543210",),
     )
     assert seen_opts[0]["stock_compat_mode"] == "scheme_c_v3"
-    assert seen_opts[0]["stock_compat_modules"] == ["Submission.F_a168d58ee7c854f2"]
+    assert seen_opts[0]["stock_compat_modules"] == ["Submission.F_fedcba9876543210"]
     assert r1.is_kernel_sound is False
     assert r1.status == "failed"
     assert (
-        "Submission/F_a168d58ee7c854f2.lean:38:8: failed to synthesize"
+        "Submission/F_fedcba9876543210.lean:38:8: failed to synthesize"
         in r1.rejection_reason()
     )
 
     r2 = await client.build(
         ".danus/stage_2",
-        stock_compat_modules=("Submission.F_a60d65126c1b85e7",),
+        stock_compat_modules=("Submission.F_0123456789abcdef",),
     )
     assert r2.is_kernel_sound is False
     assert "whnf" in r2.rejection_reason()
