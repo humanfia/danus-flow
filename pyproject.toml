@@ -19,7 +19,7 @@ dev = [
     "pytest-timeout>=2.3",
     "ruff>=0.16.5",
 ]
-hmz = ["hmz @ git+https://github.com/humanfia/humanize@2ace4953ba2de3653c919fd01041b729c3fbc30c"]
+hmz = ["hmz==0.4.5"]
 
 [tool.uv]
 package = false

@@ -21,9 +21,8 @@ from typing import TYPE_CHECKING, Any, Self
 from hmz.flows import (
     Access,
     Agent,
-    FakeTool,
-    FakeToolAgentMixin,
     Permission,
+    ReflectiveTool,
     Rule,
     allow,
     deny,
@@ -365,53 +364,53 @@ async def _handle_lean_build(args: LeanBuildInput) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Role-Gated FakeTool Definitions
+# Role-Gated ReflectiveTool Definitions
 # ---------------------------------------------------------------------------
 
-WORKER_GM_ADD_TOOL = FakeTool(
+WORKER_GM_ADD_TOOL = ReflectiveTool(
     name="gm_add",
     about="Append an entry to project-shared GlobalMemory.",
     call=_handle_worker_gm_add,
     takes=GmAddInput,
 )
-MAIN_GM_ADD_TOOL = FakeTool(
+MAIN_GM_ADD_TOOL = ReflectiveTool(
     name="gm_add",
     about="Append an entry to project-shared GlobalMemory.",
     call=_handle_main_gm_add,
     takes=GmAddInput,
 )
 GM_ADD_TOOL = WORKER_GM_ADD_TOOL
-GM_SEARCH_TOOL = FakeTool(
+GM_SEARCH_TOOL = ReflectiveTool(
     name="gm_search",
     about="Search project-shared GlobalMemory using BM25.",
     call=_handle_gm_search,
     takes=GmSearchInput,
 )
-FACT_SUBMIT_TOOL = FakeTool(
+FACT_SUBMIT_TOOL = ReflectiveTool(
     name="fact_submit",
     about="Submit a fact through Seele. Targets also require native Stock Lean verification.",
     call=_handle_fact_submit,
     takes=FactSubmitInput,
 )
-FACT_SEARCH_TOOL = FakeTool(
+FACT_SEARCH_TOOL = ReflectiveTool(
     name="fact_search",
     about="Search active kernel-verified facts in FactGraph using BM25.",
     call=_handle_fact_search,
     takes=FactSearchInput,
 )
-FACT_REVOKE_TOOL = FakeTool(
+FACT_REVOKE_TOOL = ReflectiveTool(
     name="fact_revoke",
     about="Cascade-revoke a fact and all transitive dependents from FactGraph.",
     call=_handle_fact_revoke,
     takes=FactRevokeInput,
 )
-SEELE_SEARCH_TOOL = FakeTool(
+SEELE_SEARCH_TOOL = ReflectiveTool(
     name="seele_search",
     about="Search Mathlib and the project's verified Seele library.",
     call=_handle_seele_search,
     takes=SeeleSearchInput,
 )
-LEAN_BUILD_TOOL = FakeTool(
+LEAN_BUILD_TOOL = ReflectiveTool(
     name="lean_build",
     about=(
         "Verify workspace Lean module(s) (`Submission`, `Solution`, or a `.lean` path) "
@@ -422,7 +421,7 @@ LEAN_BUILD_TOOL = FakeTool(
 )
 
 # Strict Danus role separation tables
-WORKER_TOOLS: tuple[FakeTool, ...] = (
+WORKER_TOOLS: tuple[ReflectiveTool, ...] = (
     WORKER_GM_ADD_TOOL,
     GM_SEARCH_TOOL,
     FACT_SUBMIT_TOOL,
@@ -431,7 +430,7 @@ WORKER_TOOLS: tuple[FakeTool, ...] = (
     LEAN_BUILD_TOOL,
 )
 
-MAIN_TOOLS: tuple[FakeTool, ...] = (
+MAIN_TOOLS: tuple[ReflectiveTool, ...] = (
     MAIN_GM_ADD_TOOL,
     GM_SEARCH_TOOL,
     FACT_SEARCH_TOOL,
@@ -516,7 +515,7 @@ def narrow_agent_deny_paths[TAgent: Agent](
     if not isinstance(base_perm, Permission):
         base_perm = getattr(
             agent,
-            "_permission",
+            "permission",
             Permission(preset="workspace-write", network=True),
         )
     inherited = extract_deny_paths(base_perm)
@@ -540,21 +539,21 @@ def narrow_agent_deny_paths[TAgent: Agent](
 class _DenyPathsAgentMixin:
     """Role helpers exposing ``deny_paths`` and ``with_deny_paths`` without extra role fields."""
 
-    _permission: Permission
+    permission: Permission
 
     @property
     def deny_paths(self) -> tuple[str, ...]:
         grant = getattr(self, "grant", None)
         perm = getattr(grant, "permission", None)
         return extract_deny_paths(
-            perm if isinstance(perm, Permission) else getattr(self, "_permission", None)
+            perm if isinstance(perm, Permission) else getattr(self, "permission", None)
         )
 
     @classmethod
     def permission_for(cls, *, deny_paths: Sequence[str] = ()) -> Permission:
         base = getattr(
             cls,
-            "_permission",
+            "permission",
             Permission(preset="workspace-write", network=True),
         )
         return permission_with_deny_paths(
@@ -566,40 +565,40 @@ class _DenyPathsAgentMixin:
     @classmethod
     def with_deny_paths(cls, *deny_paths: str) -> type[Self]:
         perm = cls.permission_for(deny_paths=deny_paths)
-        return type(cls.__name__, (cls,), {"_permission": perm})
+        return type(cls.__name__, (cls,), {"permission": perm})
 
 
-class WorkerAgent(_DenyPathsAgentMixin, Agent, FakeToolAgentMixin):
+class WorkerAgent(_DenyPathsAgentMixin, Agent):
     """Formal-Danus proving worker: can ``fact_submit``, cannot ``fact_revoke``."""
 
-    _permission = Permission(preset="workspace-write", network=True)
-    _skills = (WORKER_SKILL,)
-    _tools = WORKER_TOOLS
+    permission = Permission(preset="workspace-write", network=True)
+    skills = (WORKER_SKILL,)
+    tools = WORKER_TOOLS
 
 
-class MainAgent(_DenyPathsAgentMixin, Agent, FakeToolAgentMixin):
+class MainAgent(_DenyPathsAgentMixin, Agent):
     """Formal-Danus orchestrator: can ``fact_revoke`` and steer, cannot ``fact_submit``."""
 
-    _permission = Permission(preset="read-only", network=True)
-    _skills = (MAIN_SKILL,)
-    _tools = MAIN_TOOLS
+    permission = Permission(preset="read-only", network=True)
+    skills = (MAIN_SKILL,)
+    tools = MAIN_TOOLS
 
 
 class OracleAgent(_DenyPathsAgentMixin, Agent):
     """Optional read-only mathematical advisor consulted by MainAgent."""
 
-    _permission = Permission(preset="read-only", network=True)
+    permission = Permission(preset="read-only", network=True)
 
 
 class AuthorAgent(_DenyPathsAgentMixin, Agent):
     """Isolated LaTeX manuscript author fed verified FactGraph closure."""
 
-    _permission = Permission(preset="workspace-write", network=True)
-    _skills = (AUTHOR_SKILL,)
+    permission = Permission(preset="workspace-write", network=True)
+    skills = (AUTHOR_SKILL,)
 
 
 class SummarizerAgent(_DenyPathsAgentMixin, Agent):
     """Isolated human-summary writer fed only scrubbed verified mathematics."""
 
-    _permission = Permission(preset="read-only", network=True)
-    _skills = (SUMMARY_SKILL,)
+    permission = Permission(preset="read-only", network=True)
+    skills = (SUMMARY_SKILL,)
