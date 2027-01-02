@@ -198,7 +198,7 @@ dev = [
     { name = "pytest-timeout", specifier = ">=2.3" },
     { name = "ruff", specifier = ">=0.16.5" },
 ]
-hmz = [{ name = "hmz", git = "https://github.com/humanfia/humanize?rev=2ace4953ba2de3653c919fd01041b729c3fbc30c" }]
+hmz = [{ name = "hmz", specifier = "==0.4.5" }]
 
 [[package]]
 name = "dateparser"
@@ -217,8 +217,8 @@ wheels = [
 
 [[package]]
 name = "hmz"
-version = "0.0.0"
-source = { git = "https://github.com/humanfia/humanize?rev=2ace4953ba2de3653c919fd01041b729c3fbc30c#2ace4953ba2de3653c919fd01041b729c3fbc30c" }
+version = "0.4.5"
+source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cryptography" },
     { name = "dateparser" },
@@ -239,6 +239,10 @@ dependencies = [
     { name = "tomlkit" },
     { name = "typing-extensions" },
     { name = "websockets" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/b5/84/37bb8dcc23c9131bd1538c9eb76ee6c7218b6f42e8f2194f66c8d7b81a88/hmz-0.4.5.tar.gz", hash = "sha256:517dbc7736d2b25d744db6ee0a7901217eafa98927b386c947e185ecd4244e69", size = 42068786, upload-time = "2026-12-18T23:09:02.67Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/70/a4/6a69a14ee895b54723a50d9d56c60c87f64d9970a0776e79320ff9089f05/hmz-0.4.5-py3-none-any.whl", hash = "sha256:b6a87779bd3765fc874abe8e51409f8d93f9625456b43e6c55466b3b58fc2b41", size = 42470688, upload-time = "2026-12-18T23:08:56.995Z" },
 ]
 
 [[package]]

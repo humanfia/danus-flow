@@ -61,7 +61,7 @@ def test_manifest_describes_danus_flow_with_three_entries() -> None:
 
 
 def test_module_exposes_three_public_entries() -> None:
-    flows = loading.module_of(ROOT / "__init__.py", None).flows()
+    flows = loading.module_of(ROOT, None).flows()
     assert set(flows) == {"research", "write_paper", "human_summary"}
     visible = {name for name, impl in flows.items() if not impl.hidden}
     assert visible == {"research", "write_paper", "human_summary"}

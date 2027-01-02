@@ -7,7 +7,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from hmz.flows import ExecResult, FakeToolAgentMixin, SessionError
+from hmz.flows import ExecResult, SessionError
 from hmz.sdk.faking import FakeAgentDriver, FakeEnvDriver, FakeOutworlder, run_fake
 
 import __init__ as danus_flow
@@ -147,7 +147,7 @@ async def test_big_graph_prompt_limits_and_workspace_resume(count: int) -> None:
         local=driver,
         params=params,
         agents={
-            role: FakeAgentDriver(reply=capture, capabilities=(FakeToolAgentMixin,))
+            role: FakeAgentDriver(reply=capture, capabilities=())
             for role in ("oracle", "main", "worker")
         },
     )
@@ -261,12 +261,8 @@ async def test_main_prompt_surfaces_non_verification_memory_amid_verification_fl
             "seele_endpoint": "unix:///tmp/test-seele.sock",
         },
         agents={
-            "main": FakeAgentDriver(
-                reply=main_check, capabilities=(FakeToolAgentMixin,)
-            ),
-            "worker": FakeAgentDriver(
-                reply=worker_done, capabilities=(FakeToolAgentMixin,)
-            ),
+            "main": FakeAgentDriver(reply=main_check, capabilities=()),
+            "worker": FakeAgentDriver(reply=worker_done, capabilities=()),
         },
     )
     assert seen_main
@@ -368,12 +364,8 @@ async def test_role_gated_tool_separation_and_research_swarm() -> None:
         danus_flow.research,
         "Prove that the sum of the first n odd positive integers equals n^2.",
         agents={
-            "main": FakeAgentDriver(
-                reply=main_reply, capabilities=(FakeToolAgentMixin,)
-            ),
-            "worker": FakeAgentDriver(
-                reply=worker_reply, capabilities=(FakeToolAgentMixin,)
-            ),
+            "main": FakeAgentDriver(reply=main_reply, capabilities=()),
+            "worker": FakeAgentDriver(reply=worker_reply, capabilities=()),
             "oracle": FakeAgentDriver(reply="Try induction on n."),
             "human": FakeOutworlder(reply="Focus on clean induction."),
         },
@@ -443,12 +435,8 @@ async def test_main_agent_can_cascade_revoke_in_flow() -> None:
         danus_flow.research,
         "Test revocation.",
         agents={
-            "main": FakeAgentDriver(
-                reply=main_reply, capabilities=(FakeToolAgentMixin,)
-            ),
-            "worker": FakeAgentDriver(
-                reply=worker_reply, capabilities=(FakeToolAgentMixin,)
-            ),
+            "main": FakeAgentDriver(reply=main_reply, capabilities=()),
+            "worker": FakeAgentDriver(reply=worker_reply, capabilities=()),
         },
         local=ws_driver,
         params={
@@ -481,10 +469,8 @@ async def test_research_resumability_with_journal(tmp_path: Path) -> None:
         return "Solved."
 
     agents = {
-        "main": FakeAgentDriver(reply="Proceed.", capabilities=(FakeToolAgentMixin,)),
-        "worker": FakeAgentDriver(
-            reply=worker_solve, capabilities=(FakeToolAgentMixin,)
-        ),
+        "main": FakeAgentDriver(reply="Proceed.", capabilities=()),
+        "worker": FakeAgentDriver(reply=worker_solve, capabilities=()),
     }
     params = {
         "project_id": "resume_proj",
@@ -538,10 +524,8 @@ async def test_isolated_human_summary_and_write_paper_subflows() -> None:
         danus_flow.research,
         "Prove that the sum of the first n odd integers is n^2.",
         agents={
-            "main": FakeAgentDriver(reply="Go.", capabilities=(FakeToolAgentMixin,)),
-            "worker": FakeAgentDriver(
-                reply=worker_submit, capabilities=(FakeToolAgentMixin,)
-            ),
+            "main": FakeAgentDriver(reply="Go.", capabilities=()),
+            "worker": FakeAgentDriver(reply=worker_submit, capabilities=()),
         },
         local=ws_driver,
         params={
@@ -835,12 +819,12 @@ async def test_online_websearch_deny_paths_and_anti_copy_guard_in_research_flow(
         AuthorAgent,
         SummarizerAgent,
     ):
-        assert role_cls._permission.network is True
+        assert role_cls.permission.network is True
 
     narrowed_worker = WorkerAgent.with_deny_paths(
         "/opt/sibling_sample", "./Challenge.lean"
     )
-    w_perm = narrowed_worker._permission
+    w_perm = narrowed_worker.permission
     assert w_perm.network is True
     assert w_perm.access("/opt/sibling_sample") == Access.NONE
     assert w_perm.access(".") == Access.WRITE
@@ -920,10 +904,8 @@ async def test_online_websearch_deny_paths_and_anti_copy_guard_in_research_flow(
         danus_flow.research,
         "Prove Sample Task.",
         agents={
-            "main": FakeAgentDriver(reply="Plan.", capabilities=(FakeToolAgentMixin,)),
-            "worker": FakeAgentDriver(
-                reply=_worker_check, capabilities=(FakeToolAgentMixin,)
-            ),
+            "main": FakeAgentDriver(reply="Plan.", capabilities=()),
+            "worker": FakeAgentDriver(reply=_worker_check, capabilities=()),
         },
         local=FakeEnvDriver(run=_filtered_seele_cmd),
         params={
@@ -1155,12 +1137,8 @@ async def test_fact_submit_and_is_target_reject_scheme_c_failures_and_repair_in_
         danus_flow.research,
         "Prove the target theorem with Stock Lean compatibility.",
         agents={
-            "main": FakeAgentDriver(
-                reply="Proceed.", capabilities=(FakeToolAgentMixin,)
-            ),
-            "worker": FakeAgentDriver(
-                reply=_worker_turn, capabilities=(FakeToolAgentMixin,)
-            ),
+            "main": FakeAgentDriver(reply="Proceed.", capabilities=()),
+            "worker": FakeAgentDriver(reply=_worker_turn, capabilities=()),
         },
         local=ws_driver,
         params={
@@ -1361,10 +1339,8 @@ async def test_adapted_pass_cannot_rewrite_fact_or_target_sources() -> None:
         danus_flow.research,
         "Prove with adapted_pass writeback.",
         agents={
-            "main": FakeAgentDriver(reply="Go.", capabilities=(FakeToolAgentMixin,)),
-            "worker": FakeAgentDriver(
-                reply=_worker_turn, capabilities=(FakeToolAgentMixin,)
-            ),
+            "main": FakeAgentDriver(reply="Go.", capabilities=()),
+            "worker": FakeAgentDriver(reply=_worker_turn, capabilities=()),
         },
         local=ws_driver,
         params={
@@ -1553,10 +1529,8 @@ async def test_challenge_template_sorry_excluded_from_scheme_c_target_and_soluti
         danus_flow.research,
         "Solve benchmark target.",
         agents={
-            "main": FakeAgentDriver(reply="Plan.", capabilities=(FakeToolAgentMixin,)),
-            "worker": FakeAgentDriver(
-                reply=_worker_turn, capabilities=(FakeToolAgentMixin,)
-            ),
+            "main": FakeAgentDriver(reply="Plan.", capabilities=()),
+            "worker": FakeAgentDriver(reply=_worker_turn, capabilities=()),
         },
         local=ws_driver,
         params={
