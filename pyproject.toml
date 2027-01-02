@@ -1,6 +1,6 @@
 [project]
 name = "danus-flow"
-version = "0.1.0"
+version = "0.2.0"
 description = "Formal-Danus: Lean 4 Fact-Graph mathematical reasoning swarm as Humanize flows backed by Seele."
 readme = "README.md"
 requires-python = ">=3.13"
